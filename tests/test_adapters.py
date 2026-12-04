@@ -355,6 +355,17 @@ class ReviewRegressionTest(unittest.TestCase):
         unknown = classify_failure("MoH job failed: exit=12, classification='brand_new_failure'", "ValueError")
         self.assertEqual((unknown["name"], unknown["status"]), ("brand_new_failure", "error"))
 
+    def test_verifier_messages_are_not_trial_failures(self) -> None:
+        from trajectory_workbench.adapters.common import classify_reason
+
+        # "container" here is a slide container, not a sandbox one.
+        message = "CC HTML output copied to artifact directory; running the original verifier. / expected 8 data-slide/data-rsi-slide containers, found 0"
+        self.assertIsNone(classify_reason(message))
+        self.assertIsNone(classify_reason("scored R=0.87 (tier 3) / Terminated / test.sh: 281 s"))
+        self.assertEqual(classify_reason("EnvironmentStartTimeoutError: sandbox did not start")["kind"], "infra")
+        self.assertEqual(classify_reason("DockerContainerGone: connection lost")["kind"], "infra")
+        self.assertEqual(classify_reason("MoH job failed: exit=12, classification='runtime_setup_failed'")["kind"], "infra")
+
 
 class ToolErrorInferenceTest(unittest.TestCase):
     def test_unflagged_results_are_inferred_and_explicit_flags_win(self) -> None:

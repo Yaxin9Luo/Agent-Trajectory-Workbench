@@ -18,7 +18,9 @@ import {
   claimConsistency,
   tierClass,
   tierText,
+  v4IsTopTier,
   v4Status,
+  v4TopTierForScorer,
 } from "../src/trajectory_workbench/web/presentation.mjs";
 
 test("missing duration is distinct from measured zero", () => {
@@ -260,6 +262,25 @@ test("a v4 reward is shown by tier; only tier 4 counts as done", () => {
   assert.equal(tierText({ R: 0.153, tier: 2, tier_name: "L1 major" }), "tier 2 L1 major · R 0.15");
   assert.equal(tierText({ v4_r: 0.6, v4_tier: 4, v4_tier_name: "pass" }), "tier 4 pass · R 0.60");
   assert.equal(tierText({ R: null, masked: true }), "masked");
+});
+
+test("scorer-aware top tier handles 0-3 (.32) and 0-4 (.21) ladders together", () => {
+  assert.equal(v4TopTierForScorer("2026-11-10.32"), 3);
+  assert.equal(v4TopTierForScorer("2026-11-10.21"), 4);
+  assert.equal(v4TopTierForScorer(null), 4);
+  // .32 tier 3 pass is top tier and colored tier-top
+  assert.equal(v4IsTopTier({ R: 0.85, tier: 3, tier_name: "pass", scorer: "2026-11-10.32" }), true);
+  assert.equal(v4Status({ R: 0.85, tier: 3, tier_name: "pass", scorer: "2026-11-10.32" }), "pass");
+  assert.equal(tierClass({ R: 0.85, tier: 3, tier_name: "pass", scorer: "2026-11-10.32" }), "tier-top");
+  // .32 without tier_name still passes via scorer version
+  assert.equal(v4Status({ R: 0.8, tier: 3, scorer: "2026-11-10.32" }), "pass");
+  assert.equal(v4Status({ R: 0.3, tier: 2, tier_name: "L1 major", scorer: "2026-11-10.32" }), "fail");
+  // .21 tier 3 L2 severe stays fail and colored tier-3
+  assert.equal(v4Status({ R: 0.55, tier: 3, tier_name: "L2 severe", scorer: "2026-11-10.21" }), "fail");
+  assert.equal(tierClass({ R: 0.55, tier: 3, tier_name: "L2 severe", scorer: "2026-11-10.21" }), "tier-3");
+  // Masked tier 3 pass is still unknown / tier-masked
+  assert.equal(v4Status({ R: null, masked: true, tier: 3, tier_name: "pass", scorer: "2026-11-10.32" }), "unknown");
+  assert.equal(tierClass({ R: null, masked: true, tier: 3, tier_name: "pass", scorer: "2026-11-10.32" }), "tier-masked");
 });
 
 test("claim consistency compares the final claim with the outcome that counts", () => {

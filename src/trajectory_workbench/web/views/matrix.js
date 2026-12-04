@@ -178,7 +178,7 @@ function columnHead(column, ctx) {
   if (!ctx.blind) {
     if (column.rewarded) {
       parts.push(t("均值 R {r}", { r: column.r_mean == null ? "—" : formatReward(column.r_mean) }));
-      parts.push(t("tier 4：{n}", { n: column.tiers["4"] }));
+      parts.push(t("最高档：{n}", { n: column.top_tier ?? column.tiers["4"] }));
       if (column.masked) parts.push("masked " + column.masked);
     } else {
       parts.push(t("未打分"));

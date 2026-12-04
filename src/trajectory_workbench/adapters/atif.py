@@ -157,10 +157,19 @@ class AtifAdapter:
             return False
         try:
             with path.open("rb") as handle:
-                head = handle.read(4096)
+                head = handle.read(65536)
+                if b'"schema_version"' in head and b"ATIF" in head:
+                    return True
+                # Some serializers sort keys alphabetically (putting `agent` / `steps` before `schema_version`).
+                handle.seek(0, 2)
+                size = handle.tell()
+                if size > 65536:
+                    handle.seek(max(0, size - 8192))
+                    tail = handle.read(8192)
+                    return b'"schema_version"' in tail and b"ATIF" in tail
         except OSError:
             return False
-        return b'"schema_version"' in head and b"ATIF" in head
+        return False
 
     def _files(self, path: Path) -> tuple[Path, dict[str, Any] | None]:
         if path.is_dir():
@@ -210,7 +219,17 @@ class AtifAdapter:
             line = step.get("step_id")
             if source == "agent":
                 step_metrics = step.get("metrics") if isinstance(step.get("metrics"), dict) else {}
+                step_extra = step.get("extra") if isinstance(step.get("extra"), dict) else {}
                 prompt = step_metrics.get("prompt_tokens")
+                completion = step_metrics.get("completion_tokens")
+                msg_extra: dict[str, Any] = {}
+                if isinstance(prompt, int):
+                    msg_extra["context_tokens"] = prompt
+                if isinstance(completion, int):
+                    msg_extra["output_tokens"] = completion
+                stop_reason = step_extra.get("stop_reason")
+                if isinstance(stop_reason, str) and stop_reason:
+                    msg_extra["stop_reason"] = stop_reason
                 entry = builder.add_message(
                     "assistant",
                     text=text,
@@ -218,8 +237,7 @@ class AtifAdapter:
                     offset_ms=stamp,
                     line_number=line,
                     images=images,
-                    extra={"context_tokens": prompt, "output_tokens": step_metrics.get("completion_tokens")}
-                    if isinstance(prompt, int) else None,
+                    extra=msg_extra or None,
                 )
                 for call in step.get("tool_calls") or []:
                     if isinstance(call, dict):
@@ -268,10 +286,13 @@ class AtifAdapter:
                     # Not the result of a call: shown as a message, not counted as an orphan.
                     builder.add_message("system", text="[observation] " + body, offset_ms=stamp, line_number=line)
                     continue
+                is_err = extra.get("is_error")
+                if not isinstance(is_err, bool):
+                    is_err = extra.get("tool_result_is_error")
                 builder.set_result(
                     item["source_call_id"],
                     text=body,
-                    is_error=extra["is_error"] if isinstance(extra.get("is_error"), bool) else None,
+                    is_error=is_err if isinstance(is_err, bool) else None,
                     images=images,
                 )
         agent = document.get("agent") if isinstance(document.get("agent"), dict) else {}
@@ -307,7 +328,13 @@ class AtifAdapter:
         tokens = sum(
             int(final.get(key) or 0) for key in ("total_prompt_tokens", "total_completion_tokens")
         ) or None
+        completion_tokens = final.get("total_completion_tokens")
+        if not isinstance(completion_tokens, int):
+            completion_tokens = None
         run_id = str(document.get("trajectory_id") or document.get("session_id") or path.stem)
+        extra_metrics: dict[str, Any] = {"total_cost_usd": final.get("total_cost_usd"), "total_tokens": tokens}
+        if completion_tokens is not None:
+            extra_metrics["completion_tokens"] = completion_tokens
         run = finish_run(
             builder,
             adapter_id=self.adapter_id,
@@ -318,7 +345,7 @@ class AtifAdapter:
             outcome=outcome,
             meta=meta,
             available_tools=available,
-            extra_metrics={"total_cost_usd": final.get("total_cost_usd"), "total_tokens": tokens},
+            extra_metrics=extra_metrics,
         )
         deliverables = trial_deliverables(trial) if trial else []
         if deliverables:

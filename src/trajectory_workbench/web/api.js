@@ -59,6 +59,9 @@ export const api = {
   // "" (all collections) travels as ALL_COLLECTIONS so the A / B order survives.
   explore: (collections) => request("/explore?" + collections.map((name) => "collection=" + encodeURIComponent(name || ALL_COLLECTIONS)).join("&")),
   stats: (collection) => request("/stats" + query({ collection })),
+  statsCompare: (a, b, sharedOnly = false) => request("/stats/compare" + query({ a: a || "", b, shared_only: sharedOnly ? 1 : "" })),
+  runs: (collections) => request("/runs" + (collections ? "?collections=" + collections.map(encodeURIComponent).join(",") : "")),
+  groups: (params) => request("/groups" + query(params)),
   // Names are encoded one by one so a comma inside a name is not taken for a separator;
   // null lets the server pick the collections that share tasks.
   matrix: (collections) => request("/matrix" + (collections ? "?collections=" + collections.map(encodeURIComponent).join(",") : "")),

@@ -47,6 +47,68 @@ CD = re.compile(r"(?:^|&&|;|\n)\s*cd\s+([^\s;&|]+)")
 TEXT_KEY = 24
 LOOK_STEPS = 8
 
+# Model-side image blindness: the tool result carries base64 image data in the transcript,
+# but the model reports it received `[image omitted]` or cannot view images in the session.
+RESULT_IMAGE_OMITTED = re.compile(r"\[image omitted\]", re.IGNORECASE)
+BLIND_FAST_RE = re.compile(
+    r"omitted|not visible|unavailable|unreadable|text[- ]only|no vision|visually|"
+    r"(?:cannot|can't|couldn't|could not|unable to|don't|do not|not able to)\s+(?:actually\s+)?(?:see|view|inspect|read|review)|"
+    r"(?:return(?:s|ed)?|preview(?:s|ed)?|appear(?:s|ed)?)\s+(?:as\s+)?black|"
+    r"看不到|无法看到|无法查看|看不见|不能查看|没法看|被省略|不可见|无法显示|未显示|全黑|画像|スクリーンショット|視覚",
+    re.IGNORECASE,
+)
+BLIND_IMAGE_PATTERN = re.compile(
+    r"\[image omitted\]|"
+    r"""["']image omitted["']|"""
+    r"\bimage\s+omitted\b|"
+    r"\b(?:images?|screenshots?|pictures?|pngs?|jpegs?|previews?|visuals?)\s+"
+    r"(?:are|is|were|was|came back|return(?:ed|s|ing)?|appear(?:s|ed)?|show(?:s|ed)?|marked)\s+"
+    r"(?:as\s+|being\s+)?(?:[\"']?omitted[\"']?|empty/omitted|blank/omitted|not visible|omitted from|unreadable)\b|"
+    r"\b(?:image|screenshot|picture|read tool|preview)[^\n.]{0,80}\b(?:omitted|not visible to me)\b|"
+    r"\b(?:cannot|can't|couldn't|could not|unable to|don't|do not|not able to)\s+"
+    r"(?:actually\s+)?(?:visually\s+)?(?:see|view|inspect|read|review)\s+"
+    r"(?:the\s+|these\s+|any\s+|those\s+)?(?:images?|screenshots?|pictures?|pngs?|jpegs?|visuals?|crops?|contact sheets?|rendered\s+images?)\b|"
+    r"\b(?:cannot|can't|unable to)\s+visually\s+(?:review|inspect|verify|check)\s+(?:via|through|with|in)\s+(?:read|this\s+(?:session|environment|interface))\b|"
+    r"\b(?:image|visual)\s+(?:preview|viewing|inspection|display|pipeline|rendering|reading)\s+"
+    r"(?:in this (?:session|environment|interface)\s+)?(?:is|was)\s+(?:unavailable|disabled|broken|not (?:supported|available|working)|omitted)\b|"
+    r"\b(?:every|all)\s+images?\s+(?:return(?:s|ed)?|preview(?:s|ed)?|appear(?:s|ed)?)\s+(?:as\s+)?(?:black|blank|omitted)\b|"
+    r"\b(?:environment|session|interface|model|context|harness|read tool)\s+(?:doesn't|does not|cannot|can't)\s+"
+    r"(?:support|display|show|view|see|render|pass)\s+(?:image|images|visual|screenshots?)\b|"
+    r"\b(?:text[- ]only\s+(?:mode|environment|session|model|interface)|no\s+vision\s+(?:access|capability|support)|"
+    r"image\s+viewing\s+(?:is|was)\s+unavailable)\b|"
+    r"(?:看不到|无法看到|无法查看|看不见|不能查看|没法看|无法直接查看)(?:这些|该|此|任何)?(?:图|图片|截图|图像|画面|渲染图)|"
+    r"(?:图片|截图|图像)(?:被省略|均被省略|不可见|无法显示|未显示|全黑)|"
+    r"(?:画像|スクリーンショット|視覚的(?:な)?(?:検査|確認|レビュー))[^\n。]{0,30}(?:見(?:え|られ)ない|省略|利用不可|不可|表示(?:不可|されない))",
+    re.IGNORECASE,
+)
+SESSION_BLIND_PATTERN = re.compile(
+    r"\[image omitted\]|"
+    r"""["']image omitted["']|"""
+    r"\bimage\s+omitted\b|"
+    r"\b(?:every|all)\s+images?\s+(?:return(?:s|ed)?|preview(?:s|ed)?|appear(?:s|ed)?)\s+(?:as\s+)?(?:black|blank|omitted)\b|"
+    r"\b(?:image|visual)\s+(?:preview|viewing|inspection|display|pipeline|rendering)\s+"
+    r"(?:in this (?:session|environment|interface)\s+)?(?:is|was)\s+(?:unavailable|disabled|broken|not (?:supported|available|working)|omitted)\b|"
+    r"\b(?:environment|session|interface|model|context|harness|read tool)\s+(?:doesn't|does not|cannot|can't)\s+"
+    r"(?:support|display|show|view|see|render|pass)\s+(?:image|images|visual|screenshots?)\b|"
+    r"\b(?:cannot|can't|unable to)\s+(?:actually\s+)?(?:visually\s+)?(?:see|view|inspect|review)\s+"
+    r"(?:the\s+|these\s+|any\s+)?(?:images?|screenshots?|pictures?)\s+(?:in this (?:session|environment|interface)|via read)\b|"
+    r"\b(?:text[- ]only\s+(?:mode|environment|session|model|interface)|no\s+vision\s+(?:access|capability|support)|"
+    r"image\s+viewing\s+(?:is|was)\s+unavailable)\b|"
+    r"(?:无法查看|看不到|不能查看)(?:图片|截图)|(?:图片|截图)(?:被省略|均被省略|不可见)|"
+    r"(?:画像|スクリーンショット)[^\n。]{0,30}(?:省略|利用不可|不可)",
+    re.IGNORECASE,
+)
+# Lightweight shell write targets (for import-time design behaviour without full replay).
+SHELL_DELIVERABLE_WRITE = re.compile(
+    r"(?:>{1,2}\s*|\btee\s+(?:-a\s+)?|\bcp\s+\S+\s+|\bmv\s+\S+\s+|\bsed\s+(?:-\S+\s+)*-i[^\n;|&]*\s+)"
+    r"[\"']?(?P<path>[^\s\"'<>|;&]+\.html?)[\"']?",
+    re.IGNORECASE,
+)
+SCRIPT_DELIVERABLE_WRITE = re.compile(
+    r"""(?:open\([^)]*['"](?P<p1>[^'"\n]+\.html?)['"][^)]*['"][wa]|['"](?P<p2>[^'"\n]+\.html?)['"]\)\s*\.\s*write_text)""",
+    re.IGNORECASE,
+)
+
 
 def _base(name: str) -> str:
     return str(name or "").split("__")[-1].casefold()
@@ -451,19 +513,97 @@ def _slide_of(path: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def classify_looks(run: Any) -> tuple[dict[int, bool], list[int]]:
+    """Classify every image-returning tool call (by index in `run.tools`) as blind or effective.
+
+    Returns `(blind_by_index, evidence_steps)` where `blind_by_index[idx]` is True when the
+    model could not see the returned image(s) (either the tool result itself carries
+    `[image omitted]`, the immediate reaction step reports blindness, or a post-look step
+    confirms session-level image blindness), and `evidence_steps` are the steps that carry
+    the evidence (blind-look steps + reaction steps that mention blindness).
+    """
+    tools = getattr(run, "tools", None) or []
+    messages = getattr(run, "messages", None) or []
+    look_indices = [idx for idx, tool in enumerate(tools) if (tool.get("result") or {}).get("images")]
+    if not look_indices:
+        return {}, []
+    assistant_msgs = [m for m in messages if m.get("role") in {"assistant", "tool"}]
+    first_look_step = tools[look_indices[0]]["step"]
+    # Map each look step to the next look step so reactions stay bounded.
+    look_steps_sorted = sorted({tools[idx]["step"] for idx in look_indices})
+    next_look_after: dict[int, int] = {}
+    for pos, step in enumerate(look_steps_sorted):
+        if pos + 1 < len(look_steps_sorted):
+            next_look_after[step] = look_steps_sorted[pos + 1]
+
+    # Single pass over assistant messages after the first look.
+    msg_blind: dict[int, bool] = {}
+    session_blind_steps: list[int] = []
+    for m in assistant_msgs:
+        step = m["step"]
+        if step <= first_look_step:
+            continue
+        blob = (m.get("thinking") or "") + "\n" + (m.get("text") or "")
+        if not blob.strip() or not BLIND_FAST_RE.search(blob):
+            continue
+        if BLIND_IMAGE_PATTERN.search(blob):
+            msg_blind[step] = True
+            if SESSION_BLIND_PATTERN.search(blob):
+                session_blind_steps.append(step)
+
+    blind_by_index: dict[int, bool] = {}
+    evidence_steps: list[int] = []
+    session_blind = bool(session_blind_steps)
+    # Build ordered list of assistant step numbers for quick lookahead.
+    assistant_step_nums = [m["step"] for m in assistant_msgs]
+    for idx in look_indices:
+        tool = tools[idx]
+        step = tool["step"]
+        result_text = (tool.get("result") or {}).get("text") or ""
+        is_blind = False
+        if RESULT_IMAGE_OMITTED.search(result_text):
+            is_blind = True
+            evidence_steps.append(step)
+        else:
+            # Check the immediate next 1-2 assistant steps before the next look step.
+            upper = next_look_after.get(step)
+            checked = 0
+            for astep in assistant_step_nums:
+                if astep <= step:
+                    continue
+                if upper is not None and astep > upper:
+                    break
+                if msg_blind.get(astep):
+                    is_blind = True
+                    evidence_steps.extend((step, astep))
+                    break
+                checked += 1
+                if checked >= 2:
+                    break
+        if not is_blind and session_blind:
+            is_blind = True
+            evidence_steps.append(step)
+        blind_by_index[idx] = is_blind
+    if session_blind_steps:
+        evidence_steps.extend(session_blind_steps)
+    return blind_by_index, sorted(set(evidence_steps))
+
+
 def replay(run: Any) -> Replay:
     """Replay the run and record its design behaviours in order:
 
-    change  a call that changed a deliverable file
-    support a call that changed another file (a check script, notes)
-    render  a shell command that renders or screenshots
-    look    a call whose result carries an image (the agent saw a picture)
+    change     a call that changed a deliverable file
+    support    a call that changed another file (a check script, notes)
+    render     a shell command that renders or screenshots
+    look       a call whose result carries an image that the model could see
+    blind_look a call whose result carries an image but the model reported blindness
     """
     state = Replay()
     task = getattr(run, "task", None) or {}
     deliverable_names = {str(item.get("path", "")).rsplit("/", 1)[-1] for item in task.get("deliverables") or [] if isinstance(item, dict)}
     deliverable_names.discard("")
-    for tool in getattr(run, "tools", None) or []:
+    blind_looks, _ = classify_looks(run)
+    for idx, tool in enumerate(getattr(run, "tools", None) or []):
         # The shell says where it is ("Shell cwd was reset to /workspace"); relative paths
         # in later commands are resolved against that.
         if state.cwd is None and isinstance(tool.get("input"), dict):
@@ -483,17 +623,122 @@ def replay(run: Any) -> Replay:
             state.events.append({"step": tool["step"], "tool_id": tool["id"], "kind": "render", "failed": bool(result.get("is_error"))})
         if result.get("images"):
             path = _path_of(tool_input) or ""
-            state.events.append({"step": tool["step"], "tool_id": tool["id"], "kind": "look", "path": path, "slide": _slide_of(path) if path else None, "images": len(result["images"])})
+            kind = "blind_look" if blind_looks.get(idx) else "look"
+            state.events.append({"step": tool["step"], "tool_id": tool["id"], "kind": kind, "path": path, "slide": _slide_of(path) if path else None, "images": len(result["images"])})
     for entry in state.files.values():
         entry["deliverable"] = _is_deliverable(entry["path"], deliverable_names)
     return state
 
 
+def lightweight_behaviour(run: Any, *, blind_looks: dict[int, bool] | None = None) -> dict[str, Any]:
+    """Compute design behaviour counts in O(tools) at import time without reconstructing
+    HTML file contents or running Scriptlet."""
+    task = getattr(run, "task", None) or {}
+    deliverable_names = {str(item.get("path", "")).rsplit("/", 1)[-1] for item in task.get("deliverables") or [] if isinstance(item, dict)}
+    deliverable_names.discard("")
+    if blind_looks is None:
+        blind_looks, _ = classify_looks(run)
+    events: list[dict[str, Any]] = []
+    cwd: str | None = None
+
+    def resolve(raw_path: str) -> str:
+        raw_path = raw_path.strip("'\"")
+        if raw_path.startswith("/"):
+            return posixpath.normpath(raw_path)
+        return posixpath.normpath(posixpath.join(cwd or "/", raw_path))
+
+    for idx, tool in enumerate(getattr(run, "tools", None) or []):
+        result = tool.get("result") or {}
+        failed = bool(result.get("is_error"))
+        tool_input = tool.get("input")
+        if cwd is None and isinstance(tool_input, dict):
+            path0 = _path_of(tool_input) or ""
+            if "/output/" in path0:
+                cwd = path0.split("/output/")[0] or "/"
+        changed: list[str] = []
+        patch = _patch_text(tool_input)
+        if patch is not None:
+            if not failed:
+                for _, p, _ in _patch_files(patch):
+                    changed.append(p)
+        elif isinstance(tool_input, dict):
+            path = _path_of(tool_input)
+            name = _base(tool.get("name"))
+            if name in SHELL_NAMES or (path is None and isinstance(tool_input.get("command"), str)):
+                command = str(tool_input.get("command") or tool_input.get("cmd") or "")
+                if command and not failed:
+                    if "cd " in command or "cd\t" in command:
+                        for match in CD.finditer(command):
+                            target = match.group(1).strip("'\"")
+                            cwd = posixpath.normpath(posixpath.join(cwd or "/", target)) if not target.startswith("/") else posixpath.normpath(target)
+                    seen_cmd_paths: set[str] = set()
+                    if "<<" in command:
+                        for match in HEREDOC.finditer(command):
+                            target = CAT_TO.match(match.group("head"))
+                            if target:
+                                resolved = resolve(target.group("path"))
+                                if resolved not in seen_cmd_paths:
+                                    seen_cmd_paths.add(resolved)
+                                    changed.append(resolved)
+                    if "cat " in command and ">" in command:
+                        for match in CAT_CONCAT.finditer(command):
+                            resolved = resolve(match.group("path"))
+                            if resolved not in seen_cmd_paths:
+                                seen_cmd_paths.add(resolved)
+                                changed.append(resolved)
+                    if "sed " in command and "-i" in command:
+                        for match in SED_INPLACE.finditer(command):
+                            resolved = resolve(match.group("path"))
+                            if resolved not in seen_cmd_paths:
+                                seen_cmd_paths.add(resolved)
+                                changed.append(resolved)
+                    if ".htm" in command.lower():
+                        for match in SHELL_DELIVERABLE_WRITE.finditer(command):
+                            resolved = resolve(match.group("path"))
+                            if resolved not in seen_cmd_paths:
+                                seen_cmd_paths.add(resolved)
+                                changed.append(resolved)
+                        if "open(" in command or "write_text" in command:
+                            for match in SCRIPT_DELIVERABLE_WRITE.finditer(command):
+                                raw = match.group("p1") or match.group("p2")
+                                if raw:
+                                    resolved = resolve(raw)
+                                    if resolved not in seen_cmd_paths:
+                                        seen_cmd_paths.add(resolved)
+                                        changed.append(resolved)
+            elif path is not None and name not in READ_NAMES and not failed:
+                content = tool_input.get("content", tool_input.get("file_text"))
+                if (
+                    isinstance(content, str)
+                    or isinstance(tool_input.get("edits"), list)
+                    or _pair(tool_input) is not None
+                    or (tool_input.get("command") == "insert" and isinstance(tool_input.get("new_str"), str))
+                ):
+                    changed.append(path)
+        reset = CWD_RESET.search(result.get("text") or "")
+        if reset:
+            cwd = reset.group(1)
+        for path in changed:
+            events.append({"step": tool["step"], "tool_id": tool["id"], "kind": "change" if _is_deliverable(path, deliverable_names) else "support", "path": path})
+        command = str(tool_input.get("command") or tool_input.get("cmd") or "") if isinstance(tool_input, dict) else ""
+        if (_base(tool.get("name")) in SHELL_NAMES or command) and RENDER.search(command) and patch is None:
+            events.append({"step": tool["step"], "tool_id": tool["id"], "kind": "render", "failed": failed})
+        if result.get("images"):
+            path = _path_of(tool_input) or "" if isinstance(tool_input, dict) else ""
+            kind = "blind_look" if blind_looks.get(idx) else "look"
+            events.append({"step": tool["step"], "tool_id": tool["id"], "kind": kind, "path": path, "slide": _slide_of(path) if path else None, "images": len(result["images"])})
+    messages = getattr(run, "messages", None) or []
+    return behaviour(events, len(messages))
+
+
 def behaviour(events: list[dict[str, Any]], last_step: int) -> dict[str, Any]:
     """Counts a reader compares across runs. A cycle is: the deliverable changes, the agent
-    then looks at a picture, and changes the deliverable again."""
+    then effectively looks at a picture, and changes the deliverable again. Blind looks
+    (where the model reported it could not see the returned image) are counted separately
+    and do not count as effective visual checks."""
     changes = [event for event in events if event["kind"] == "change"]
     looks = [event for event in events if event["kind"] == "look"]
+    blind_looks = [event for event in events if event["kind"] == "blind_look"]
     renders = [event for event in events if event["kind"] == "render"]
     cycles = 0
     phase = "start"
@@ -504,21 +749,34 @@ def behaviour(events: list[dict[str, Any]], last_step: int) -> dict[str, Any]:
             phase = "changed"
         elif event["kind"] == "look" and phase == "changed":
             phase = "looked"
-    last_look = looks[-1]["step"] if looks else None
-    last_change = changes[-1]["step"] if changes else None
+    last_look_idx = max((i for i, e in enumerate(events) if e["kind"] == "look"), default=None)
+    last_blind_idx = max((i for i, e in enumerate(events) if e["kind"] == "blind_look"), default=None)
+    last_render_idx = max((i for i, e in enumerate(events) if e["kind"] == "render"), default=None)
+    last_change_idx = max((i for i, e in enumerate(events) if e["kind"] == "change"), default=None)
+    last_look = events[last_look_idx]["step"] if last_look_idx is not None else None
+    last_blind = events[last_blind_idx]["step"] if last_blind_idx is not None else None
+    last_render = events[last_render_idx]["step"] if last_render_idx is not None else None
+    last_change = events[last_change_idx]["step"] if last_change_idx is not None else None
     return {
         "changes": len(changes),
         "change_steps": len({event["step"] for event in changes}),
         "renders": len(renders),
         "looks": len(looks),
+        "blind_looks": len(blind_looks),
+        "total_looks": len(looks) + len(blind_looks),
         "images": sum(event.get("images", 1) for event in looks),
+        "blind_images": sum(event.get("images", 1) for event in blind_looks),
         "cycles": cycles,
         "first_look_step": looks[0]["step"] if looks else None,
         "last_look_step": last_look,
+        "last_blind_look_step": last_blind,
+        "last_render_step": last_render,
         "last_change_step": last_change,
-        # Changes to the deliverable that no later look could have checked.
-        "changes_after_last_look": sum(1 for event in changes if last_look is None or event["step"] > last_look),
-        "looked_after_last_change": bool(last_look is not None and last_change is not None and last_look > last_change),
+        # Changes to the deliverable that no later effective look could have checked.
+        "changes_after_last_look": sum(1 for i, event in enumerate(events) if event["kind"] == "change" and (last_look_idx is None or i > last_look_idx)),
+        "looked_after_last_change": bool(last_look_idx is not None and last_change_idx is not None and last_look_idx > last_change_idx),
+        "rendered_after_last_change": bool(last_render_idx is not None and last_change_idx is not None and last_render_idx > last_change_idx),
+        "blind_looked_after_last_change": bool(last_blind_idx is not None and last_change_idx is not None and last_blind_idx > last_change_idx),
         "steps": last_step,
     }
 

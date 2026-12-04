@@ -22,6 +22,8 @@ export async function renderLibrary(root, ctx, params, still) {
     v4_r_min: params.get("v4_r_min") || "",
     v4_r_max: params.get("v4_r_max") || "",
     v4_check: params.get("v4_check") || "",
+    v4_masked_reason: params.get("v4_masked_reason") || "",
+    failure_kind: params.get("failure_kind") || "",
     sort: params.get("sort") || "imported",
     offset: Number(params.get("offset") || 0),
   };
@@ -51,7 +53,7 @@ export async function renderLibrary(root, ctx, params, still) {
     "header",
     { class: "page-head" },
     h("div", {}, h("span", { class: "eyebrow" }, t("轨迹库")), h("h1", {}, title)),
-    h("div", { class: "head-actions" }, compareLink, status, exportMenu(), jevStatus, batchButton)
+    h("div", { class: "head-actions" }, compareLink, h("a", { class: "button-like", href: "#/groups" }, t("同题组 →")), status, exportMenu(), jevStatus, batchButton)
   );
 
   /** Export what the current filters show as training JSONL plus a data card. */
@@ -87,6 +89,8 @@ export async function renderLibrary(root, ctx, params, still) {
             v4_r_min: ctx.blind ? "" : filters.v4_r_min,
             v4_r_max: ctx.blind ? "" : filters.v4_r_max,
             v4_check: ctx.blind ? "" : filters.v4_check,
+            v4_masked_reason: ctx.blind ? "" : filters.v4_masked_reason,
+            failure_kind: filters.failure_kind,
             episodes: filters.view === "episode" ? 1 : "",
             roles: filters.view === "episode" || filters.view === "all" ? "" : filters.view,
           },
@@ -184,15 +188,24 @@ export async function renderLibrary(root, ctx, params, still) {
     select("ready", [["", t("训练就绪：全部")], ["1", t("可直接训练")], ["0", t("有阻断问题")]], t("训练就绪")),
     select("issue", [["", t("全部就绪问题")], ...Object.entries(taxonomy.readiness_issues || {}).map(([key, text]) => [key, tb(text)])], t("就绪问题")),
     select("view", [["episode", t("按 episode（一行一次尝试）")], ["main,segment", t("主轨迹+分段")], ["subagent", t("只看子代理")], ["all", t("全部轨迹")]], t("显示单位")),
-    ctx.blind ? null : select("v4_tier", [["", t("v4 tier：全部")], ["any", t("有 v4 reward")], ["none", t("没有 v4 reward")], ["masked", "masked"], ["4", "tier 4"], ["3", "tier 3"], ["2", "tier 2"], ["1", "tier 1"], ["0", "tier 0"]], "v4 reward tier"),
+    ctx.blind ? null : select("v4_tier", [["", t("v4 tier：全部")], ["any", t("有 v4 reward")], ["none", t("没有 v4 reward")], ["masked", "masked"], ["top", t("最高档（pass）")], ["not_top", t("未达最高档")], ["4", "tier 4"], ["3", "tier 3"], ["2", "tier 2"], ["1", "tier 1"], ["0", "tier 0"]], "v4 reward tier"),
     ctx.blind ? null : select("v4_errors", [["", t("v4 报错：全部")], ["1", t("有报错（masked / 失败阶段 / deck fault / 重试）")], ["0", t("无报错")]], t("v4 reward 是否有报错")),
     ctx.blind ? null : rangeInput("v4_r_min", "R ≥"),
     ctx.blind ? null : rangeInput("v4_r_max", "R ≤"),
-    // Set from the statistics page (decks on which one reward check failed); removable here.
+    // Set from statistics / run views; removable here.
+    filters.flag && filters.flag.includes(",")
+      ? h("button", { type: "button", class: "chip filter-chip", title: t("取消这个筛选"), onclick: () => update({ flag: "" }) }, t("组合信号：{flags} ✕", { flags: filters.flag.split(",").map((k) => tb(taxonomy.flags[k] || k)).join(" + ") }))
+      : null,
+    filters.failure_kind
+      ? h("button", { type: "button", class: "chip filter-chip", title: t("取消这个筛选"), onclick: () => update({ failure_kind: "" }) }, t("失败种类：{kind} ✕", { kind: tb(taxonomy.failure_kinds?.[filters.failure_kind] || filters.failure_kind) }))
+      : null,
+    !ctx.blind && filters.v4_masked_reason
+      ? h("button", { type: "button", class: "chip filter-chip", title: t("取消这个筛选"), onclick: () => update({ v4_masked_reason: "" }) }, t("masked 原因：{reason} ✕", { reason: filters.v4_masked_reason }))
+      : null,
     !ctx.blind && filters.v4_check
       ? h("button", { type: "button", class: "chip filter-chip", title: t("取消这个筛选"), onclick: () => update({ v4_check: "" }) }, t("扣分项：{id} ✕", { id: filters.v4_check }))
       : null,
-    select("sort", [["imported", t("最近导入")], ["steps", t("步数最多")], ["errors", t("报错最多")], ["task", t("按任务分组")], ["title", t("标题")], ...(ctx.blind ? [] : [["v4_r", t("v4 R 高→低")], ["v4_r_asc", t("v4 R 低→高")], ["v4_tier", t("v4 tier 高→低")], ["v4_seconds", t("v4 打分耗时最长")]])], t("排序"))
+    select("sort", [["imported", t("最近导入")], ["steps", t("步数最多")], ["errors", t("报错最多")], ["tokens", t("总 token 最多")], ["completion_tokens", t("输出 token 最多")], ["duration", t("时长最长")], ["thinking_ratio", t("思考占比最高")], ["task", t("按任务分组")], ["title", t("标题")], ...(ctx.blind ? [] : [["v4_r", t("v4 R 高→低")], ["v4_r_asc", t("v4 R 低→高")], ["v4_tier", t("v4 tier 高→低")], ["v4_seconds", t("v4 打分耗时最长")]])], t("排序"))
   );
 
   function rangeInput(name, label) {
@@ -284,6 +297,8 @@ export async function renderLibrary(root, ctx, params, still) {
       v4_r_min: ctx.blind ? "" : filters.v4_r_min,
       v4_r_max: ctx.blind ? "" : filters.v4_r_max,
       v4_check: ctx.blind ? "" : filters.v4_check,
+      v4_masked_reason: ctx.blind ? "" : filters.v4_masked_reason,
+      failure_kind: filters.failure_kind,
       sort: ctx.blind && filters.sort.startsWith("v4_") ? "imported" : filters.sort,
       offset: filters.offset,
       limit: PAGE,
@@ -363,7 +378,7 @@ function episodeRow(item, ctx) {
   return h(
     "div",
     { class: "episode" },
-    row({ ...item, steps: episode.steps, tool_errors: episode.tool_errors, flags: episode.flags, duration_ms: episode.duration_ms ?? item.duration_ms }, ctx, false, {
+    row({ ...item, steps: episode.steps, tool_errors: episode.tool_errors, flags: episode.flags, duration_ms: episode.duration_ms ?? item.duration_ms, tokens: episode.tokens ?? item.tokens, completion_tokens: episode.completion_tokens ?? item.completion_tokens, thinking_ratio: episode.thinking_ratio ?? item.thinking_ratio }, ctx, false, {
       toggle,
       summary: parts.join(" · "),
       warn: Boolean(episode.missing_segments?.length || episode.head_missing),
@@ -413,6 +428,12 @@ function row(item, ctx, nested = false, episode = null) {
       ? t("v4 奖励：{tier}（评测脚本：{verifier}，不作数）", { tier: tierText(item), verifier: OUTCOME_LABELS[item.outcome_status] || item.outcome_status || "—" })
       : OUTCOME_LABELS[status];
   const kind = item.extra?.subagent_type ? (item.extra.description ? t("{type}：{description}", { type: item.extra.subagent_type, description: item.extra.description }) : item.extra.subagent_type) : "";
+  const metaParts = [
+    item.harness || item.adapter_id,
+    item.duration_ms ? formatDuration(item.duration_ms) : null,
+    item.completion_tokens != null ? t("输出 {n} tok", { n: formatCount(item.completion_tokens) }) : (item.tokens != null ? formatCount(item.tokens) + " tok" : null),
+    item.thinking_ratio != null ? t("思考 {pct}", { pct: Math.round(item.thinking_ratio * 100) + "%" }) : null,
+  ].filter(Boolean);
   return h(
     "a",
     { class: "row" + (nested ? " nested" : ""), href: "#/t/" + encodeURIComponent(item.id), onclick: () => { ctx.queueNav = null; } },
@@ -424,7 +445,7 @@ function row(item, ctx, nested = false, episode = null) {
       h("small", {}, [item.task_id || "", nested ? "" : role, item.run_id].filter(Boolean).join(" · ")),
       episode?.summary ? h("small", { class: episode.warn ? "episode-summary warn" : "episode-summary" }, episode.summary) : null
     ),
-    h("span", { class: "cell-meta" }, h("span", {}, item.model || "—"), h("small", {}, (item.harness || item.adapter_id) + (item.duration_ms ? " · " + formatDuration(item.duration_ms) : "")), ctx.blind ? null : v4Badge(item)),
+    h("span", { class: "cell-meta" }, h("span", {}, item.model || "—"), h("small", {}, metaParts.join(" · ")), ctx.blind ? null : v4Badge(item)),
     h("span", { class: "num" }, String(item.steps ?? "—")),
     h("span", { class: "num" + (item.tool_errors ? " bad-text" : "") }, String(item.tool_errors ?? 0)),
     h("span", { class: "chips" }, flags),

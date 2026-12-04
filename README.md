@@ -7,6 +7,8 @@ and exports, and a daily rollout-reading practice on top.
 Source files are never copied or modified: the Workbench indexes paths (and byte offsets
 inside large JSONL files) in a SQLite database and reads transcripts on demand.
 
+For external coding agents auditing trajectories via CLI or HTTP, see [docs/AGENTS-API.md](docs/AGENTS-API.md).
+
 ## Start
 
 Requires Python 3.11+. Install with `uv sync` (or `pip install -e .`).

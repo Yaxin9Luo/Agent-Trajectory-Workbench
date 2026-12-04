@@ -395,7 +395,28 @@ FAILURE_KINDS: dict[str, tuple[str, str]] = {
     "AgentSafetyRefusalError": ("error", "agent"),
 }
 FAILURE_KIND_INFRA = {"infra": True, "grader": True, "budget": False, "agent": False}
+FAILURE_KIND_LABELS = {
+    "budget": "预算超限（超时/上下文/输出）",
+    "infra": "基础设施/容器故障",
+    "grader": "评分器/验证器故障",
+    "agent": "代理执行失败",
+    "other": "其他报错",
+}
 MOH_CLASSIFICATION = re.compile(r"classification=['\"]?([a-z_]+)")
+FAILURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def classify_reason(reason: str | None) -> dict[str, Any] | None:
+    """Classify a stored `outcome_reason` string (e.g. 'AgentTimeoutError: ...')."""
+    if not reason or not isinstance(reason, str):
+        return None
+    head = reason.split(":", 1)[0].strip()
+    # Only an exception class or a MoH classification names a trial failure. Anything else
+    # is the verifier's own message ("expected 8 data-slide containers, found 0"), and the
+    # infra keyword heuristic must not read words like "container" in it.
+    if not FAILURE_NAME.fullmatch(head) and not MOH_CLASSIFICATION.search(reason):
+        return None
+    return classify_failure(head, reason[:200])
 
 
 def classify_failure(*names: str | None) -> dict[str, Any] | None:
@@ -747,6 +768,8 @@ def finish_run(
     ]
     task = task_from_messages(messages, task_id)
     meta = dict(meta or {})
+    measured_outputs = [m["output_tokens"] for m in messages if isinstance(m.get("output_tokens"), int)]
+    measured_contexts = [m["context_tokens"] for m in messages if isinstance(m.get("context_tokens"), int)]
     metrics = {
         "model": meta.get("model"),
         "max_offset_ms": last if stamps else None,
@@ -764,6 +787,9 @@ def finish_run(
         "workbench_calls": 0,
         "total_cost_usd": None,
         "total_tokens": None,
+        "completion_tokens": sum(measured_outputs) if measured_outputs else None,
+        "max_turn_output_tokens": max(measured_outputs) if measured_outputs else None,
+        "measured_context_peak": max(measured_contexts) if measured_contexts else None,
         "longest_gap_ms": max(gaps) if gaps else None,
         # Tool results whose call never appeared (or that name no call at all).
         "orphan_results": len(builder._pending_results) + builder.unmatched_results,

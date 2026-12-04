@@ -237,3 +237,26 @@
 - [ ] 先记着，待查：双容器链路（11-17 15:14 起，`part0_dual_container`）没把附件放进沙箱。step 0 的 64 条带附件轨迹里 49 条读到了附件，step 9 的 48 条一条都没读到
 - [ ] 先记着，待查：模型看不到截图。轨迹文件里图片数据在，模型侧收到的是 `[image omitted]`；step 0 有 63/128 条、step 9 有 90/128 条在思考里明说看不到
 - [ ] 同题对比：RL checkpoint 还没有在 test50 上测过（只有起点模型 SFT C 修 mask ckpt180 有，旧评测链路）
+
+## 2026-12-04：按轨迹审计博客迭代（执行：Antigravity Gemini 4 Neon；计划与审核：Claude）
+依据：https://kokolerk.github.io/blog/rl-trajectory-audit/ 。本地样本（step 0、9 的轨迹、奖励、deck）：`~/.agent-trajectory-workbench/rl-1116c-sample`。不调 Jev、不跑打分器、不做会改步号的修复。
+- [x] niulai 导入 step 1–8（`rl-1116c-step1` … `step8`）
+- [x] D1 信号层：环境探针、未受惩罚的行为、Loop 升级、思考占比、设计行为落库（已审，268 / 29 测试通过）
+- [x] D2 统计页「行为与环境」面板、两个集合对比、`#/runs` 训练 run 视图、底层失败种类落库（已审，274 / 29 测试通过，一个面板数字独立复算一致）
+- [x] 2 训练 run 视图（并入 D2）
+- [x] D3 同题组视图 `#/groups`、阅读器同题其他尝试带 reward、队列修复与加桶、对比页去掉「越少越绿」、最高档按打分器判断、`import-rl-run` 原生支持 verl 910C 目录（已审，281 / 30；一次偶发失败未复现）
+- [x] 4 Loop 检测升级（并入 D1）
+- [x] 5 每日队列加桶（并入 D3）
+- [x] D4 给 agent 读的入口：CLI `show` / `digest` / `list` 筛选 / `search` / `annotate`，HTTP `digest.md|json`，`docs/AGENTS-API.md`（已审，289 / 30；在 niulai 上跑通 digest）
+- [x] niulai 更新到 D1–D3（未提交的工作区版本），13 个 RL 集合用新代码重新导入；库备份 `workbench.db.bak-1204`
+- [x] D4 审完后再更新一次 niulai（没有再重新导入：`show` 之外的列表 JSON 里「最后一次改动后是否渲染」这几个新字段要重新导入才有）
+- [x] niulai 导入新 run `slides_128npu_256k_tp8_90m_v32_bal_1203_0752`（verl 910C，.32 打分器）：`rl-1203v32-step2`（125 条）、`step3`（124 条）、`step4`（只跑完 3 条）。目录命名是 `<题>_a<次>_<hash>`，没有 step 信息，靠链接目录 `$Y/rl-links/…`（按完成时间分批，对照表 `names.tsv`）转成导入器认的命名
+- [x] `import-rl-run` 原生支持 verl 910C 目录（`--first-step 2`），真实 run 上 step 2、3 各 128 条全部导入；链接目录 `$Y/rl-links` 已不用
+- [x] 最高档按打分器判断（niulai 上 `.32` 的 step 2 显示 50/115 到最高档）
+- [x] 少导入的几条：改用原生导入后 128 条齐全；导入器现在把产出 0 条的源写进 errors
+- [x] 统计页「底层失败种类」把 1116c step 0–2 的 122–124 条算成 infra：根因是验证器消息里的 “data-slide container” 命中了基础设施关键词；现在只有异常类名或 MoH classification 才归类，niulai 库里 379 条旧误判已清掉
+- [ ] 新 run 1203 的 step 2 → 3：输出撞上限 13 → 20 条、思考重复打转 16 → 20 条、未交付 11 → 9 条，待读轨迹确认
+- [ ] 以上全部改动未提交（工作区，基于 2f8ad22）；niulai 跑的就是这份未提交的代码
+- [x] 两个旧工作树目录已删；`worktree-agent-aeaa4683a29b4142a` 分支已合入并删除
+- [ ] `worktree-agent-a5087fb35e25f78d2` 分支保留：digest 那个提交已被 D4 取代，但 f922dea（搜索片段并行加载、列表行瘦身）没进 main，要不要捡回来待定
+- [x] 侧栏集合列表在对比页 / 单条阅读页点了不跳转 → 现在进该集合的轨迹库

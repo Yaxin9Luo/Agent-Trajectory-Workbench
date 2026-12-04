@@ -3,12 +3,14 @@ import { clear, empty, h, persist, remember } from "./dom.js";
 import { LANGUAGES, language, setLanguage, t, tb } from "./i18n.mjs";
 import { formatCount } from "./presentation.mjs";
 import { renderLibrary } from "./views/library.js";
+import { renderGroups } from "./views/groups.js";
 import { renderMatrix } from "./views/matrix.js";
 import { renderCompareHome, renderPair } from "./views/pair.js";
 import { renderQueue } from "./views/queue.js";
 import { renderReader } from "./views/reader.js";
 import { renderExplore } from "./views/explore.js";
 import { renderRewrites } from "./views/rewrites.js";
+import { renderRuns } from "./views/runs.js";
 import { renderSearch } from "./views/search.js";
 import { renderStats } from "./views/stats.js";
 
@@ -64,12 +66,22 @@ async function route() {
   clear(elements.view, target);
   const still = () => token === routeToken;
   try {
+    if ((page === "library" || page === "groups") && params.has("collection")) {
+      const wanted = params.get("collection") || "";
+      if (wanted !== ctx.collection && (wanted === "" || ctx.collections.some((item) => item.collection === wanted))) {
+        ctx.collection = wanted;
+        persist("collection", ctx.collection);
+        renderCollections();
+      }
+    }
     if (page === "t" && parts[1]) await renderReader(target, parts[1], ctx, still, params);
     else if (page === "pair" && parts[1] && parts[2]) await renderPair(target, parts[1], parts[2], ctx, still);
     else if (page === "compare") await renderCompareHome(target, ctx);
+    else if (page === "groups") await renderGroups(target, ctx, params, still);
     else if (page === "matrix") await renderMatrix(target, ctx, still);
+    else if (page === "runs") await renderRuns(target, ctx, params, still);
     else if (page === "queue") await renderQueue(target, ctx, params, still);
-    else if (page === "stats") await renderStats(target, ctx, still);
+    else if (page === "stats") await renderStats(target, ctx, params, still);
     else if (page === "search") await renderSearch(target, ctx, params, still);
     else if (page === "explore") await renderExplore(target, ctx, params, still);
     else if (page === "rewrites") await renderRewrites(target, ctx, parts, params, still);
@@ -112,6 +124,18 @@ function renderCollections() {
                 ctx.collection = item.collection;
                 persist("collection", item.collection);
                 renderCollections();
+                const { parts, params } = parseHash();
+                if ((parts[0] === "library" || parts[0] === "groups") && params.has("collection")) {
+                  params.delete("collection");
+                  const tail = params.toString();
+                  location.replace("#/" + parts[0] + (tail ? "?" + tail : ""));
+                }
+                // One trajectory or a pair does not depend on the collection: picking a
+                // collection there means "show me that collection".
+                if (parts[0] === "t" || parts[0] === "pair") {
+                  location.hash = "#/library";
+                  return;
+                }
                 route();
               },
             },

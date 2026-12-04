@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from trajectory_workbench import adapters as adapter_registry
 from trajectory_workbench import (
-    artifact, excerpt, explorer, exporter, harness, practice, readiness, rewrite, rewrite_annotations, rewrite_review, search, signals,
+    artifact, digest, excerpt, explorer, exporter, harness, practice, readiness, rewrite, rewrite_annotations, rewrite_review, search, signals,
 )
 from trajectory_workbench.insights import artifact_diff, compare_runs, error_aggregation
 from trajectory_workbench.jev import (
@@ -32,7 +32,7 @@ from trajectory_workbench.jev import (
     JevUnavailable,
     outcome_consistency,
 )
-from trajectory_workbench.adapters.common import estimate_tokens
+from trajectory_workbench.adapters.common import FAILURE_KIND_LABELS, classify_reason, estimate_tokens
 from trajectory_workbench.ledgers import LEDGER_VERSION, build_ledgers
 from trajectory_workbench.models import NormalizedRun
 from trajectory_workbench.registry import Registry
@@ -53,8 +53,9 @@ SNIPPET_TRAJECTORIES = 20
 SUMMARY_COLUMNS = (
     "id", "collection", "adapter_id", "path", "title", "run_id", "task_key", "task_id", "model", "harness",
     "group_key", "group_role", "segment", "outcome_status", "outcome_score", "outcome_reason", "infra_failure",
-    "steps", "tool_calls", "tool_errors", "duration_ms", "tokens", "flags", "jev_summary", "imported_at",
-    "episode_head", "episode", "extra", "ready",
+    "failure_kind", "steps", "tool_calls", "tool_errors", "duration_ms", "tokens", "flags", "jev_summary", "imported_at",
+    "episode_head", "episode", "extra", "ready", "completion_tokens", "context_peak", "max_turn_output_tokens",
+    "thinking_ratio", "loop_step_ratio", "design_behaviour",
 )
 CACHE_SIZE = 24
 # Rewrite review pages (aligned diffs of one record) kept in memory.
@@ -221,6 +222,9 @@ class WorkbenchService:
             except Exception as error:
                 report["errors"].append({"path": str(path), "error": str(error)[:300]})
                 continue
+            if not rows:
+                report["errors"].append({"path": str(path), "error": "source yielded 0 trajectories (unrecognized or empty format)"})
+                continue
             report["sources"] += 1
             report["trajectories"] += len(rows)
             report["adapters"][adapter.adapter_id] = report["adapters"].get(adapter.adapter_id, 0) + len(rows)
@@ -285,6 +289,11 @@ class WorkbenchService:
         # source as a prefix (spawned-thread keys on calls too, so links still match).
         keys = {key: scope(value) for key, value in keys.items()}
         role = meta.get("group_role")
+        outcome_detail = outcome.get("detail") if isinstance(outcome.get("detail"), dict) else {}
+        failure_kind = outcome_detail.get("failure_kind")
+        if failure_kind is None and (outcome.get("status") or "unknown") != "pass" and outcome.get("reason"):
+            classified = classify_reason(str(outcome.get("reason")))
+            failure_kind = (classified or {}).get("kind")
         return {
             "id": row_id,
             "source_id": source_id,
@@ -306,6 +315,7 @@ class WorkbenchService:
             "outcome_score": outcome.get("score"),
             "outcome_reason": outcome.get("reason"),
             "infra_failure": outcome.get("infra_failure"),
+            "failure_kind": failure_kind,
             "steps": len(run.messages),
             "tool_calls": len(run.tools),
             "tool_errors": computed["values"]["tool_errors"],
@@ -333,6 +343,12 @@ class WorkbenchService:
             "error_templates": error_templates or None,
             "readiness": ready,
             "ready": ready["ready"],
+            "completion_tokens": computed["values"].get("completion_tokens"),
+            "context_peak": computed["values"].get("context_peak"),
+            "max_turn_output_tokens": computed["values"].get("max_turn_output_tokens"),
+            "thinking_ratio": computed["values"].get("thinking_ratio"),
+            "loop_step_ratio": computed["values"].get("loop_step_ratio"),
+            "design_behaviour": computed["values"].get("design_behaviour"),
         }
 
     def start_import(self, source_path: str, collection: str | None, index_text: bool = True) -> dict[str, Any]:
@@ -1053,6 +1069,7 @@ class WorkbenchService:
             if summary:
                 row = {**row, "steps": summary.get("steps", row.get("steps")),
                        "tool_errors": summary.get("tool_errors", row.get("tool_errors")),
+                       "tokens": summary.get("tokens", row.get("tokens")),
                        "flags": summary.get("flags", row.get("flags"))}
             episodes.append(row)
         return episodes, head_of
@@ -1149,7 +1166,16 @@ class WorkbenchService:
             "masked": sum(1 for row in rows if row["masked"]), "matched_decks": matched, "errors": errors,
         }
 
-    def import_rl_run(self, run_root: str, collection: str, steps: list[int] | None = None, progress: Callable[..., None] | None = None) -> dict[str, Any]:
+    def import_rl_run(
+        self,
+        run_root: str,
+        collection: str,
+        steps: list[int] | None = None,
+        progress: Callable[..., None] | None = None,
+        *,
+        gap_seconds: float = 3600.0,
+        first_step: int = 1,
+    ) -> dict[str, Any]:
         """Index the rollouts of an RL run (optionally only some steps) as `collection`, and
         each rollout's own sandbox reward under the label of the same name."""
         supplied = Path(run_root).expanduser()
@@ -1159,21 +1185,48 @@ class WorkbenchService:
         name = (collection or "").strip()
         if not name:
             raise ValueError("collection is required")
-        rows, trials, errors = v4_reward.read_rl_run(base, set(steps) if steps else None)
+        scan = v4_reward.scan_rl_run(
+            base,
+            set(steps) if steps else None,
+            gap_seconds=gap_seconds,
+            first_step=first_step,
+        )
+        rows = scan["rows"]
+        trials = scan["trials"]
+        errors = list(scan["errors"])
         if not trials:
             raise ValueError(f"No rollouts found under {base}/episodes" + (f" for steps {sorted(steps)}" if steps else ""))
-        report = {"collection": name, "run": str(base), "steps": sorted(steps) if steps else None, "trajectories": 0, "errors": errors}
-        for index, trial in enumerate(trials, start=1):
+        report: dict[str, Any] = {
+            "collection": name,
+            "run": str(base),
+            "layout": scan["layout"],
+            "steps": sorted(steps) if steps else None,
+            "trajectories": 0,
+            "errors": errors,
+        }
+        if scan["batches"]:
+            report["batches"] = scan["batches"]
+        if scan["layout"] == "timestamp_batches" or scan["unfinished"]:
+            report["unfinished"] = len(scan["unfinished"])
+            report["unfinished_episodes"] = scan["unfinished"]
+        if scan["unrecognized"]:
+            report["unrecognized_episodes"] = scan["unrecognized"]
+        for index, (ep_name, trial) in enumerate(trials, start=1):
             if progress:
-                progress(done=index - 1, message=f"{index}/{len(trials)} {trial.name}")
+                progress(done=index - 1, message=f"{index}/{len(trials)} {ep_name}")
             adapter = adapter_registry.detect(trial)
             if adapter is None:
-                errors.append({"task_id": trial.name, "error": "not a Harbor trial"})
+                errors.append({"task_id": ep_name, "error": "not a Harbor trial (missing result.json or trajectory.json)"})
                 continue
             try:
-                report["trajectories"] += len(self._index_source(adapter, trial, name, None, 0))
+                indexed = self._index_source(adapter, trial, name, None, 0)
             except Exception as error:
-                errors.append({"task_id": trial.name, "error": str(error)[:300]})
+                errors.append({"task_id": ep_name, "error": str(error)[:300]})
+                continue
+            if not indexed:
+                errors.append({"task_id": ep_name, "error": "source yielded 0 trajectories (unrecognized or empty trajectory.json)"})
+                continue
+            report["trajectories"] += len(indexed)
         self.store.rebuild_episodes(name)
         self.store.prune_step_text()
         report["replaced_rewards"] = self.store.replace_v4_rewards(name, rows)
@@ -1238,7 +1291,7 @@ class WorkbenchService:
         position = {name: index for index, name in enumerate(names)}
         columns = [
             {"name": name, "episodes": 0, "tasks": 0, "unkeyed": 0, "rewarded": 0, "scored": 0, "masked": 0,
-             "r_mean": None, "tiers": {str(tier): 0 for tier in range(5)}, "_r": []}
+             "top_tier": 0, "r_mean": None, "tiers": {str(tier): 0 for tier in range(5)}, "_r": []}
             for name in names
         ]
         tasks: dict[str, dict[str, Any]] = {}
@@ -1248,8 +1301,10 @@ class WorkbenchService:
             reward = None
             if row.get("v4_label"):
                 masked = bool(row.get("v4_masked")) or row.get("v4_r") is None
+                is_top = bool(row.get("v4_is_top")) if not masked else False
                 reward = {
                     "R": None if masked else row["v4_r"], "tier": row.get("v4_tier"), "tier_name": row.get("v4_tier_name"),
+                    "scorer": row.get("v4_scorer"), "is_top": is_top,
                     "masked": masked, "label": row["v4_label"], "task_id": row.get("v4_task_id"), "still": row.get("v4_still"),
                 }
                 column["rewarded"] += 1
@@ -1257,6 +1312,8 @@ class WorkbenchService:
                     column["masked"] += 1
                 else:
                     column["scored"] += 1
+                    if is_top:
+                        column["top_tier"] += 1
                     column["_r"].append(row["v4_r"])
                     tier = row.get("v4_tier")
                     if tier is not None:
@@ -1312,26 +1369,52 @@ class WorkbenchService:
 
     def _related(self, row: dict[str, Any], column: str) -> list[dict[str, Any]]:
         # Other attempts at the same task, one row per episode, across all collections.
+        # Current collection first, then sorted by scored R descending (masked next, unscored last).
         _, rows = self.store.query_trajectories(
             reviewer=self.reviewer, **{column: row[column]}, episodes=True, sort="task", limit=200
         )
-        return [
-            {
-                "id": item["id"],
-                "title": item["title"],
-                "run_id": item["run_id"],
-                "group_role": item.get("group_role"),
-                "segment": item.get("segment"),
-                "model": item.get("model"),
-                "collection": item.get("collection"),
-                "outcome_status": item.get("outcome_status"),
-                "steps": item.get("steps"),
-                "reviewed": item.get("reviewed_at") is not None,
-            }
-            for item in rows
-            if item["id"] != row["id"]
-            and not (row.get("group_key") and item.get("group_key") == row["group_key"])
-        ]
+        related: list[dict[str, Any]] = []
+        for item in rows:
+            if item["id"] == row["id"]:
+                continue
+            if row.get("group_key") and item.get("group_key") == row["group_key"]:
+                continue
+            has_v4 = bool(item.get("v4_label"))
+            masked = bool(item.get("v4_masked")) or item.get("v4_r") is None if has_v4 else False
+            related.append(
+                {
+                    "id": item["id"],
+                    "title": item["title"],
+                    "run_id": item["run_id"],
+                    "rollout_name": practice.rollout_name_of(item),
+                    "group_role": item.get("group_role"),
+                    "segment": item.get("segment"),
+                    "model": item.get("model"),
+                    "collection": item.get("collection"),
+                    "same_collection": item.get("collection") == row.get("collection"),
+                    "outcome_status": item.get("v4_status") or item.get("outcome_status"),
+                    "steps": item.get("steps"),
+                    "reviewed": item.get("reviewed_at") is not None,
+                    "v4_label": item.get("v4_label"),
+                    "v4_tier": item.get("v4_tier"),
+                    "v4_tier_name": item.get("v4_tier_name"),
+                    "v4_r": None if (has_v4 and masked) else item.get("v4_r"),
+                    "v4_masked": masked if has_v4 else None,
+                    "v4_status": item.get("v4_status"),
+                    "v4_scorer": item.get("v4_scorer"),
+                    "v4_is_top": item.get("v4_is_top"),
+                }
+            )
+        related.sort(
+            key=lambda entry: (
+                0 if entry["same_collection"] else 1,
+                0 if (entry["v4_label"] and not entry["v4_masked"] and entry["v4_r"] is not None) else (1 if entry["v4_label"] else 2),
+                -(float(entry["v4_r"]) if (entry["v4_label"] and not entry["v4_masked"] and entry["v4_r"] is not None) else -1.0),
+                entry["rollout_name"],
+                entry["id"],
+            )
+        )
+        return related
 
     def get_episode(self, trajectory_id: str) -> dict[str, Any]:
         """The episode tree: main trajectory and context segments in order (with
@@ -1718,7 +1801,7 @@ class WorkbenchService:
             raise KeyError(trajectory_id)
         return self.store.annotations(trajectory_id)
 
-    def save_annotation(self, trajectory_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+    def save_annotation(self, trajectory_id: str, fields: dict[str, Any], *, reviewer: str | None = None) -> dict[str, Any]:
         row = self.store.get_trajectory(trajectory_id)
         if row is None:
             raise KeyError(trajectory_id)
@@ -1731,6 +1814,19 @@ class WorkbenchService:
             raise ValueError("step must be an integer") from error
         if not 1 <= step <= (row.get("steps") or 0):
             raise ValueError("step is outside the trajectory")
+        if reviewer is not None:
+            author = reviewer.strip()
+            if not author:
+                raise ValueError("reviewer must not be empty")
+        elif "agent" in fields and fields.get("agent") is not None:
+            raw_agent = str(fields.get("agent") or "").strip()
+            if raw_agent.startswith("agent:"):
+                raw_agent = raw_agent[len("agent:"):].strip()
+            if not raw_agent:
+                raise ValueError("agent name must not be empty")
+            author = f"agent:{raw_agent}"
+        else:
+            author = self.reviewer
         annotation_id = fields.get("id")
         if "label" in fields or not annotation_id:
             label = fields.get("label") or None
@@ -1739,10 +1835,90 @@ class WorkbenchService:
             label = next((item["label"] for item in self.store.annotations(trajectory_id) if item["id"] == int(annotation_id)), None)
         if label is not None and not isinstance(label, str):
             raise ValueError("label must be a string")
-        return self.store.save_annotation(trajectory_id, self.reviewer, step, note[:4000], label, int(annotation_id) if annotation_id else None)
+        return self.store.save_annotation(trajectory_id, author, step, note[:4000], label, int(annotation_id) if annotation_id else None)
 
     def delete_annotation(self, trajectory_id: str, annotation_id: int) -> None:
         self.store.delete_annotation(trajectory_id, self.reviewer, annotation_id)
+
+    def trajectory_digest(
+        self,
+        trajectory_id: str,
+        *,
+        steps: str | None = None,
+        max_chars: int = digest.DEFAULT_MAX_CHARS,
+        fmt: str = "markdown",
+    ) -> dict[str, Any] | str:
+        """Read-only compact summary (and optional expanded step range) for one trajectory."""
+        if fmt not in {"markdown", "json"}:
+            raise ValueError("format must be 'markdown' or 'json'")
+        row, run = self._load(trajectory_id)
+        arts = self.artifacts(trajectory_id)
+        reward = self.v4_reward_for(row)
+        notes = self.store.annotations(trajectory_id)
+        review = self.store.get_review(trajectory_id, self.reviewer)
+        positions = {id(tool): index for index, tool in enumerate(run.tools)}
+        base_agent = harness.base_agent(run)
+        messages = [self._with_media_urls(trajectory_id, m, positions=positions, base_agent=base_agent) for m in run.messages]
+        data = digest.build_trajectory_summary(
+            row,
+            run,
+            reward=reward,
+            artifacts_payload=arts,
+            annotations=notes,
+            review=review,
+            messages=messages,
+            steps_spec=steps,
+            max_chars=max_chars,
+        )
+        return data if fmt == "json" else digest.render_trajectory_markdown(data)
+
+    def collection_digest(
+        self,
+        collection: str,
+        *,
+        vs: str | None = None,
+        shared_only: bool = False,
+        top: int = 5,
+        fmt: str = "markdown",
+    ) -> dict[str, Any] | str:
+        """Read-only collection overview (or side-by-side comparison), using indexed rows only."""
+        if fmt not in {"markdown", "json"}:
+            raise ValueError("format must be 'markdown' or 'json'")
+        col = (collection or "").strip()
+        if not col:
+            raise ValueError("collection is required")
+        episodes = self.store.episode_stats_rows([col])
+        if not episodes:
+            raise ValueError(f"unknown collection: {col}")
+        st = self.stats(col)
+        gr = self.groups(col, sort="spread")
+        all_rewards = self.store.v4_rewards_all()
+        matched = self.store.match_v4_rewards(episodes, all_rewards)
+        v4_by_id = {tid: json.loads(rw["payload"]) for tid, rw in matched.items()}
+
+        vs_col = (vs or "").strip() or None
+        cmp = vs_gr = vs_eps = vs_v4_by_id = None
+        if vs_col:
+            cmp = self.stats_compare(col, vs_col, shared_only=shared_only)
+            vs_gr = self.groups(vs_col, sort="spread")
+            vs_eps = self.store.episode_stats_rows([vs_col])
+            vs_matched = self.store.match_v4_rewards(vs_eps, all_rewards)
+            vs_v4_by_id = {tid: json.loads(rw["payload"]) for tid, rw in vs_matched.items()}
+
+        data = digest.build_collection_digest(
+            col,
+            stats=st,
+            groups=gr,
+            episodes=episodes,
+            v4_by_id=v4_by_id,
+            vs_collection=vs_col,
+            compare=cmp,
+            vs_groups=vs_gr,
+            vs_episodes=vs_eps,
+            vs_v4_by_id=vs_v4_by_id,
+            top=top,
+        )
+        return data if fmt == "json" else digest.render_collection_digest_markdown(data)
 
     def excerpt(self, trajectory_id: str, steps: str | None, hide_outcome: bool = False) -> str:
         """Markdown of the chosen steps (default: annotated steps and the turning point)."""
@@ -1804,9 +1980,34 @@ class WorkbenchService:
     def queue(self, collection: str | None, date: str | None, size: int) -> dict[str, Any]:
         day = date or datetime.now(UTC).date().isoformat()
         rows, head_of = self._episodes(collection)
+        # An episode with a v4 reward is judged by the reward, not by the harness verifier;
+        # keep `raw_outcome_status` so underlying trial errors can still be bucketed.
+        all_rewards = self.store.v4_rewards_all()
+        matched_raw = self.store.match_v4_rewards(rows, all_rewards)
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            item = {**row, "raw_outcome_status": row.get("outcome_status")}
+            rw_row = matched_raw.get(row["id"])
+            if rw_row is not None:
+                payload = json.loads(rw_row["payload"])
+                masked = v4_reward.is_masked(payload)
+                st = v4_reward.status(payload)
+                item.update(
+                    outcome_status=st,
+                    v4_label=rw_row["label"],
+                    v4_tier=payload.get("tier"),
+                    v4_tier_name=payload.get("tier_name"),
+                    v4_r=None if masked else payload.get("R"),
+                    v4_masked=masked,
+                    v4_status=st,
+                    v4_scorer=payload.get("scorer"),
+                    v4_is_top=v4_reward.is_top_tier(payload),
+                    v4_masked_reason=v4_reward.masked_reason(payload) if masked else None,
+                )
+            enriched.append(item)
         reviews = self._episode_reviews(collection, head_of)
         queue = practice.build_queue(
-            rows, reviews, date=day, seed_scope=f"{collection or '*'}:{self.reviewer}", size=max(4, min(100, size))
+            enriched, reviews, date=day, seed_scope=f"{collection or '*'}:{self.reviewer}", size=max(4, min(100, size))
         )
         for item in queue["items"]:
             item["trajectory"] = self._list_item(item["trajectory"])
@@ -1823,26 +2024,359 @@ class WorkbenchService:
         return reviews
 
     def stats(self, collection: str | None) -> dict[str, Any]:
-        episodes, head_of = self._episodes(collection)
+        raw_episodes = self.store.episode_stats_rows([collection] if collection else None)
+        head_of = self.store.episode_head_map(collection)
+        all_rewards = self.store.v4_rewards_all()
+        matched_raw = self.store.match_v4_rewards(raw_episodes, all_rewards)
+        v4_by_id = {tid: json.loads(rw["payload"]) for tid, rw in matched_raw.items()}
+        decks = [{"id": tid, "reward": rw} for tid, rw in v4_by_id.items()]
         # An episode with a v4 reward is judged by the reward, not by the harness verifier.
-        decks = self.store.v4_decks(collection)
-        judged = {deck["id"]: v4_reward.status(deck["reward"]) for deck in decks}
-        episodes = [{**row, "outcome_status": judged[row["id"]]} if row["id"] in judged else row for row in episodes]
+        judged = {tid: v4_reward.status(rw) for tid, rw in v4_by_id.items()}
+        episodes = []
+        for row in raw_episodes:
+            summary = row.get("episode") or {}
+            merged = row
+            if summary:
+                merged = {
+                    **row,
+                    "steps": summary.get("steps", row.get("steps")),
+                    "tool_errors": summary.get("tool_errors", row.get("tool_errors")),
+                    "flags": summary.get("flags", row.get("flags")),
+                }
+            if row["id"] in judged:
+                merged = {**merged, "outcome_status": judged[row["id"]]}
+            episodes.append(merged)
         reviews = [
             {**review, "outcome_status": judged[head]} if head in judged else review
             for head, review in self._episode_reviews(collection, head_of).items()
         ]
         result = practice.collection_stats(episodes, reviews, jev_version=STEP_VERSION)
+        result["tasks"] = len({row["task_key"] for row in raw_episodes if row.get("task_key")})
         result["v4"] = v4_reward.collection_stats(decks)
+        result["behaviour"] = practice.behaviour_stats(raw_episodes, v4_by_id)
         result["readiness"] = readiness_stats(self.store.all_trajectories(collection, columns=("id", "readiness")))
         result["harness"] = harness_stats(self.store.all_trajectories(collection, columns=("id", "signals", "jev_summary")))
         result["jev"]["usage"] = self.store.jev_usage(collection)
         return result
 
+    def stats_compare(self, collection_a: str | None, collection_b: str, *, shared_only: bool = False) -> dict[str, Any]:
+        """Side-by-side collection statistics (behaviour, length, errors, v4 rewards and check
+        deltas), with task overlap count and optional restriction to shared tasks."""
+        col_a = (collection_a or "").strip() or None
+        col_b = (collection_b or "").strip()
+        if not col_b:
+            raise ValueError("collection b is required")
+        if col_a == col_b:
+            raise ValueError("cannot compare a collection with itself")
+        rows_a = self.store.episode_stats_rows([col_a] if col_a else None)
+        rows_b = self.store.episode_stats_rows([col_b])
+        if col_a and not rows_a:
+            raise ValueError(f"unknown collection: {col_a}")
+        if not rows_b:
+            raise ValueError(f"unknown collection: {col_b}")
+        tasks_a = {r["task_key"] for r in rows_a if r.get("task_key")}
+        tasks_b = {r["task_key"] for r in rows_b if r.get("task_key")}
+        shared = tasks_a & tasks_b
+        overlap = {
+            "tasks_a": len(tasks_a),
+            "tasks_b": len(tasks_b),
+            "shared_tasks": len(shared),
+            "episodes_a": len(rows_a),
+            "episodes_b": len(rows_b),
+            "shared_episodes_a": sum(1 for r in rows_a if r.get("task_key") in shared),
+            "shared_episodes_b": sum(1 for r in rows_b if r.get("task_key") in shared),
+        }
+        if shared_only:
+            rows_a = [r for r in rows_a if r.get("task_key") in shared]
+            rows_b = [r for r in rows_b if r.get("task_key") in shared]
+        all_rewards = self.store.v4_rewards_all()
+
+        def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            matched = self.store.match_v4_rewards(rows, all_rewards)
+            v4_by_id = {tid: json.loads(rw["payload"]) for tid, rw in matched.items()}
+            decks = [{"id": tid, "reward": rw} for tid, rw in v4_by_id.items()]
+            judged = {tid: v4_reward.status(rw) for tid, rw in v4_by_id.items()}
+            outcomes: dict[str, int] = {}
+            for row in rows:
+                st = judged.get(row["id"], row.get("outcome_status") or "unknown")
+                outcomes[st] = outcomes.get(st, 0) + 1
+            return {
+                "total": len(rows),
+                "tasks": len({r["task_key"] for r in rows if r.get("task_key")}),
+                "outcomes": outcomes,
+                "v4": v4_reward.collection_stats(decks),
+                "behaviour": practice.behaviour_stats(rows, v4_by_id),
+            }
+
+        side_a = summarize(rows_a)
+        side_b = summarize(rows_b)
+        return {
+            "a": col_a,
+            "b": col_b,
+            "shared_only": bool(shared_only),
+            "overlap": overlap,
+            "stats_a": side_a,
+            "stats_b": side_b,
+            "check_deltas": practice.check_deltas(side_a["v4"], side_b["v4"]),
+        }
+
+    def _detect_rl_runs(
+        self,
+        all_rewards: list[dict[str, Any]],
+        col_order: dict[str, str],
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """Auto-detect RL runs from `v4_rewards` rows that carry `rl_step` and share an
+        episodes parent directory. Returns `(detected_runs, step_by_collection)`."""
+        rl_rewards = []
+        parsed_step: dict[int, int] = {}
+        for idx, rw in enumerate(all_rewards):
+            raw = rw.get("payload") or ""
+            if '"rl_step"' not in raw:
+                continue
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                continue
+            step = payload.get("rl_step")
+            if isinstance(step, int) and not isinstance(step, bool):
+                rl_rewards.append(rw)
+                parsed_step[id(rw)] = step
+        if not rl_rewards:
+            return [], {}
+        heads = self.store.episode_head_paths()
+        matched = self.store.match_v4_rewards(heads, rl_rewards)
+        head_col = {row["id"]: row["collection"] for row in heads}
+        by_col_steps: dict[str, set[int]] = {}
+        by_col_parents: dict[str, dict[str, int]] = {}
+        for tid, rw in matched.items():
+            col = head_col.get(tid)
+            if not col:
+                continue
+            by_col_steps.setdefault(col, set()).add(parsed_step[id(rw)])
+            parent = str(Path(rw["runs_root"]).parent)
+            counts = by_col_parents.setdefault(col, {})
+            counts[parent] = counts.get(parent, 0) + 1
+        step_by_col: dict[str, int] = {}
+        runs_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for col, steps in by_col_steps.items():
+            step = min(steps)
+            step_by_col[col] = step
+            parent = max(by_col_parents[col].items(), key=lambda pair: pair[1])[0]
+            runs_by_parent.setdefault(parent, []).append({"collection": col, "rl_step": step})
+        detected = []
+        for parent, entries in runs_by_parent.items():
+            entries.sort(key=lambda item: (item["rl_step"], item["collection"]))
+            p = Path(parent)
+            run_root = str(p.parent) if p.name == "episodes" else parent
+            latest = max((col_order.get(item["collection"], "") for item in entries), default="")
+            detected.append({
+                "run_root": run_root,
+                "name": Path(run_root).name or run_root,
+                "collections": entries,
+                "_latest": latest,
+            })
+        detected.sort(key=lambda item: (-len(item["collections"]), item["_latest"]), reverse=False)
+        # Prefer the run with the most steps; break ties by most recently imported.
+        detected.sort(key=lambda item: (len(item["collections"]), item["_latest"]), reverse=True)
+        for item in detected:
+            item.pop("_latest", None)
+        return detected, step_by_col
+
+    def run_stats(self, collections: list[str] | None = None) -> dict[str, Any]:
+        """Ordered multi-collection training run / checkpoint progression view.
+
+        Without `collections`, auto-detects RL runs via `rl_step` and shared episodes parent
+        directory and selects the primary detected run in step order; otherwise honors the
+        caller's exact collection order (useful for fixed-eval checkpoints too)."""
+        col_rows = self.store.collections(self.reviewer)
+        all_names = [row["collection"] for row in col_rows]
+        col_imported = {row["collection"]: row.get("imported_at") or "" for row in col_rows}
+        known = set(all_names)
+        all_rewards = self.store.v4_rewards_all()
+        detected_runs, step_by_col = self._detect_rl_runs(all_rewards, col_imported)
+
+        given = collections is not None
+        if given:
+            selected = list(dict.fromkeys(name for name in (collections or []) if name))
+            unknown = [name for name in selected if name not in known]
+            if unknown:
+                raise ValueError("unknown collection: " + ", ".join(unknown))
+            rule = "given"
+        elif detected_runs:
+            selected = [item["collection"] for item in detected_runs[0]["collections"]]
+            rule = "auto_rl"
+        else:
+            shared = self.store.collections_sharing_tasks()
+            selected = list(reversed(shared)) if shared else list(reversed(all_names))
+            rule = "fallback"
+
+        rows_all = self.store.episode_stats_rows(selected) if selected else []
+        by_col: dict[str, list[dict[str, Any]]] = {name: [] for name in selected}
+        for row in rows_all:
+            by_col[row["collection"]].append(row)
+        matched_all = self.store.match_v4_rewards(rows_all, all_rewards)
+        payload_cache: dict[str, dict[str, Any]] = {
+            tid: json.loads(rw["payload"]) for tid, rw in matched_all.items()
+        }
+
+        steps_out: list[dict[str, Any]] = []
+        task_sets: list[set[str]] = []
+        check_meta: dict[str, dict[str, Any]] = {}
+        for name in selected:
+            col_eps = by_col[name]
+            col_v4_by_id = {r["id"]: payload_cache[r["id"]] for r in col_eps if r["id"] in payload_cache}
+            decks = [{"id": tid, "reward": rw} for tid, rw in col_v4_by_id.items()]
+            v4 = v4_reward.collection_stats(decks)
+            beh = practice.behaviour_stats(col_eps, col_v4_by_id)
+            tasks = {r["task_key"] for r in col_eps if r.get("task_key")}
+            task_sets.append(tasks)
+
+            v4_summary = None
+            checks_map: dict[str, dict[str, Any]] = {}
+            if v4:
+                tier_counts = {str(t): 0 for t in range(5)}
+                tier_counts["masked"] = v4["masked"]
+                for entry in v4["tiers"]:
+                    if entry["tier"] == "masked":
+                        tier_counts["masked"] = entry["count"]
+                    elif isinstance(entry["tier"], int) and 0 <= entry["tier"] <= 4:
+                        tier_counts[str(entry["tier"])] += entry["count"]
+                scored = v4["scored"]
+                top_tier = v4["statuses"]["pass"]
+                top_share = round(top_tier / scored, 4) if scored else None
+                v4_summary = {
+                    "decks": v4["decks"],
+                    "scored": scored,
+                    "masked": v4["masked"],
+                    "r_mean": v4["r_mean"],
+                    "r_median": v4["r_median"],
+                    "tiers": tier_counts,
+                    "max_tier": v4.get("max_tier", v4_reward.DEFAULT_TOP_TIER),
+                    "top_tier": top_tier,
+                    "top_tier_share": top_share,
+                    "tier4": top_tier,
+                    "tier4_share": top_share,
+                    "masked_share": round(v4["masked"] / v4["decks"], 4) if v4["decks"] else None,
+                    "clean": v4["clean"],
+                    "clean_share": round(v4["clean"] / v4["decks"], 4) if v4["decks"] else None,
+                    "masked_reasons": v4["masked_reasons"],
+                    "scorer_events": v4["scorer_events"],
+                    "subscores": v4["subscores"],
+                }
+                for chk in v4["checks"]:
+                    cid = chk["id"]
+                    sevs = chk.get("severities") or {}
+                    sev = max(sevs.items(), key=lambda pair: pair[1])[0] if sevs else None
+                    checks_map[cid] = {
+                        "decks": chk["decks"],
+                        "total": v4["decks"],
+                        "share": round(chk["decks"] / v4["decks"], 4) if v4["decks"] else None,
+                    }
+                    check_meta.setdefault(cid, {"id": cid, "layer": chk.get("layer"), "severity": sev})
+
+            all_metrics = beh["length"]["all"]["metrics"]
+            steps_out.append({
+                "collection": name,
+                "rl_step": step_by_col.get(name),
+                "episodes": len(col_eps),
+                "tasks": len(tasks),
+                "sandbox_slides": beh["sandbox_slides"],
+                "v4": v4_summary,
+                "group_signal": beh["group_signal"],
+                "trial_failures": beh["errors"],
+                "medians": {k: all_metrics[k]["p50"] for k in practice.LENGTH_METRICS},
+                "signals": {
+                    s["key"]: {"hits": s["hits"], "applicable": s["applicable"], "share": s["share"]}
+                    for s in beh["signals"]
+                },
+                "cross_items": {
+                    c["key"]: {"hits": c["hits"], "applicable": c["applicable"], "share": c["share"]}
+                    for c in beh["cross_items"]
+                },
+                "design": beh["design"],
+                "checks": checks_map,
+            })
+
+        # Rank v4 checks by failure-rate change across steps (first -> last, then max swing, then max share).
+        top_checks = []
+        for cid, meta in check_meta.items():
+            series = []
+            for step in steps_out:
+                if step["v4"] is None:
+                    series.append(None)
+                else:
+                    entry = step["checks"].get(cid)
+                    series.append(entry["share"] if entry else 0.0)
+            valid = [v for v in series if v is not None]
+            if not valid:
+                continue
+            first_share = valid[0]
+            last_share = valid[-1]
+            delta = round(last_share - first_share, 4) if len(valid) >= 2 else None
+            swing = round(max(valid) - min(valid), 4) if len(valid) >= 2 else 0.0
+            top_checks.append({
+                **meta,
+                "first_share": first_share,
+                "last_share": last_share,
+                "delta": delta,
+                "max_swing": swing,
+                "max_share": max(valid),
+            })
+        top_checks.sort(
+            key=lambda item: (
+                -(abs(item["delta"]) if item["delta"] is not None else -1.0),
+                -item["max_swing"],
+                -item["max_share"],
+                item["id"],
+            )
+        )
+        top_checks = top_checks[:12]
+
+        adjacent = []
+        for i in range(len(steps_out) - 1):
+            ta, tb_set = task_sets[i], task_sets[i + 1]
+            adjacent.append({
+                "a": steps_out[i]["collection"],
+                "b": steps_out[i + 1]["collection"],
+                "tasks_a": len(ta),
+                "tasks_b": len(tb_set),
+                "shared": len(ta & tb_set),
+            })
+        overlap_summary = {
+            "adjacent": adjacent,
+            "all_disjoint": bool(adjacent) and all(pair["shared"] == 0 for pair in adjacent),
+            "all_same_tasks": bool(adjacent) and all(
+                pair["tasks_a"] > 0 and pair["shared"] == pair["tasks_a"] == pair["tasks_b"] for pair in adjacent
+            ),
+        }
+
+        return {
+            "rule": rule,
+            "detected_runs": detected_runs,
+            "all_collections": all_names,
+            "steps": steps_out,
+            "top_checks": top_checks,
+            "overlap_summary": overlap_summary,
+        }
+
+    def groups(self, collection: str | None = None, *, sort: str = "spread", zero_signal_only: bool = False) -> dict[str, Any]:
+        """Per-task rollout groups with R distribution, zero-signal flags and best/worst pair links."""
+        col = (collection or "").strip() or None
+        raw_episodes = self.store.episode_stats_rows([col] if col else None)
+        all_rewards = self.store.v4_rewards_all()
+        matched_raw = self.store.match_v4_rewards(raw_episodes, all_rewards)
+        v4_by_id = {tid: json.loads(rw["payload"]) for tid, rw in matched_raw.items()}
+        result = practice.task_groups(raw_episodes, v4_by_id, sort=sort, zero_signal_only=zero_signal_only)
+        result["collection"] = col
+        result["sort"] = sort
+        result["zero_signal_only"] = bool(zero_signal_only)
+        return result
+
     def taxonomy(self) -> dict[str, Any]:
         return {**practice.taxonomy(), "readiness_issues": readiness.ISSUE_LABELS, "jev_flags": STEP_FLAG_LABELS,
                 "jev_thresholds": {key: flag_threshold(key) for key in (*STEP_NOULS, HARNESS_FLAG)}, "jev_unvalidated": list(UNVALIDATED),
-                "rewrite_errors": rewrite_review.ERROR_TYPES, "rewrite_misses": rewrite_review.MISS_TYPES}
+                "rewrite_errors": rewrite_review.ERROR_TYPES, "rewrite_misses": rewrite_review.MISS_TYPES,
+                "failure_kinds": FAILURE_KIND_LABELS}
 
     # -- Jev ----------------------------------------------------------------------------
 

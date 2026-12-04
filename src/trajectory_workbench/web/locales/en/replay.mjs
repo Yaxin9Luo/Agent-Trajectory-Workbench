@@ -2,6 +2,7 @@
 export default {
   "改交付物": "Changes the deliverable",
   "看图": "Looks at a picture",
+  "看图但模型说看不到": "Look the model says it cannot see",
   "渲染 / 截图": "Renders / screenshots",
   "改辅助文件": "Changes a support file",
   "整份写入": "whole file written",
@@ -24,8 +25,10 @@ export default {
   "改交付物 {n} 次（{steps} 步）": "{n} {n|change|changes} to the deliverable ({steps} {steps|step|steps})",
   "渲染 / 截图 {n} 次": "{n} {n|render|renders}",
   "看图 {n} 次": "{n} {n|look|looks} at a picture",
+  "看图但模型说看不到 {n} 次": "{n} {n|look|looks} the model says it cannot see",
   "看图后再改 {n} 轮": "{n} look-then-change {n|round|rounds}",
   "从没看过图": "Never looked at a picture",
+  "没看到过图（{n} 次看图模型说看不到）": "Never saw a picture ({n} {n|look|looks} the model says it cannot see)",
   "最后一次看图之后又改了 {n} 次，没再看": "{n} {n|change|changes} after the last look, not looked at again",
   "最后一次改动之后看过图": "Looked at a picture after the last change",
   "第 {n} 版（改之前）": "Version {n} (before)",

@@ -39,14 +39,22 @@ export function createAnnotations(reader, trajectoryId, onChange) {
       .filter((item) => item.step === step)
       .map((note) => {
         const status = h("span", { class: "save-status" });
+        const isAgent = typeof note.reviewer === "string" && note.reviewer.startsWith("agent:");
+        const agentName = isAgent ? note.reviewer.slice(6) : "";
         return h(
           "div",
-          { class: "step-note" },
-          h("span", { class: "step-note-text" }, note.label ? h("b", {}, labelText(note.label) + " · ") : null, note.note),
+          { class: isAgent ? "step-note agent-note" : "step-note" },
+          h(
+            "span",
+            { class: "step-note-text" },
+            isAgent ? h("span", { class: "step-note-agent" }, t("Agent 批注 · {name}", { name: agentName })) : null,
+            note.label ? h("b", {}, labelText(note.label) + " · ") : null,
+            note.note
+          ),
           h(
             "span",
             { class: "step-note-actions" },
-            h("button", { type: "button", class: "link-button", onclick: () => edit(slot, step, note) }, t("改")),
+            isAgent ? null : h("button", { type: "button", class: "link-button", onclick: () => edit(slot, step, note) }, t("改")),
             h(
               "button",
               {

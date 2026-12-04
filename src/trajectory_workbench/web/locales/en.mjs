@@ -7,7 +7,9 @@ import jev from "./en/jev.mjs";
 import ledgers from "./en/ledgers.mjs";
 import moh from "./en/moh.mjs";
 import library from "./en/library.mjs";
+import groups from "./en/groups.mjs";
 import stats from "./en/stats.mjs";
+import runs from "./en/runs.mjs";
 import pair from "./en/pair.mjs";
 import matrix from "./en/matrix.mjs";
 import queue from "./en/queue.mjs";
@@ -21,6 +23,6 @@ import app from "./en/app.mjs";
 import replay from "./en/replay.mjs";
 import backend from "./en/backend.mjs";
 
-export const TABLES = { rewrites, "rewrite-batch": rewrite_batch, reader, jev, ledgers, moh, library, stats, pair, matrix, queue, explore, review, v4reward, annotations, search, presentation, app, replay, backend };
+export const TABLES = { rewrites, "rewrite-batch": rewrite_batch, reader, jev, ledgers, moh, library, groups, stats, runs, pair, matrix, queue, explore, review, v4reward, annotations, search, presentation, app, replay, backend };
 
 export default Object.assign({}, ...Object.values(TABLES));

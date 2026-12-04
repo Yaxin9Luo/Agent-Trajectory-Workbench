@@ -1216,20 +1216,27 @@ function renderRelated(run, ctx) {
   const card = h("section", { class: "panel inspector-card" });
   const sameTask = run.same_task || [];
   if (!sameTask.length) return card.appendChild(h("div", { class: "panel-head" }, h("div", {}, h("h2", {}, t("同一道题的其他尝试")), h("p", {}, t("没有找到（按任务 id 或题面开头匹配）"))))) && card;
-  const item = (entry, pairable) =>
-    h(
+  const item = (entry, pairable) => {
+    const rewarded = !ctx.blind && entry.v4_label;
+    const dotClass = ctx.blind ? "muted" : rewarded ? tierClass(entry) : outcomeTone(entry.outcome_status);
+    const labelParts = [
+      entry.group_role && entry.group_role !== "main" ? ROLE_LABELS[entry.group_role] + (entry.segment ? " " + entry.segment : "") : null,
+      entry.rollout_name || entry.model || entry.collection || entry.run_id || entry.id,
+      entry.collection && entry.collection !== run.collection ? entry.collection : null,
+      !entry.rollout_name && entry.model ? entry.model : null,
+      t("{count} 步", { count: entry.steps }),
+    ].filter(Boolean);
+    return h(
       "div",
       { class: "related-row" },
-      h("span", { class: "dot " + (ctx.blind ? "muted" : outcomeTone(entry.outcome_status)) }),
-      h(
-        "a",
-        { href: "#/t/" + encodeURIComponent(entry.id) },
-        (entry.group_role && entry.group_role !== "main" ? ROLE_LABELS[entry.group_role] + (entry.segment ? " " + entry.segment : "") + " · " : "") + (entry.model || entry.collection || "") + " · " + t("{count} 步", { count: entry.steps })
-      ),
+      h("span", { class: "dot " + dotClass }),
+      h("a", { href: "#/t/" + encodeURIComponent(entry.id) }, labelParts.join(" · ")),
+      rewarded ? chip(tierText(entry), "v4-badge " + tierClass(entry)) : null,
       pairable ? h("a", { class: "link-button", href: "#/pair/" + encodeURIComponent(run.id) + "/" + encodeURIComponent(entry.id) }, t("对照读")) : null
     );
+  };
   card.append(h("div", { class: "panel-head" }, h("div", {}, h("h2", {}, t("同一道题的其他尝试（{count}）", { count: sameTask.length })), h("p", {}, t("每行一个 episode；分段和子代理在顶部 Episode 条")))));
-  card.append(sameTask.slice(0, 30).map((entry) => item(entry, true)));
+  card.append(...sameTask.slice(0, 30).map((entry) => item(entry, true)));
   return card;
 }
 

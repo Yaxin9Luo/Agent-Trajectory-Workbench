@@ -386,6 +386,34 @@ export function groupByLayer(items) {
 const V4_SEVERITY_RANK = { invalid: 0, fatal: 1, major: 2, severe: 3, normal: 4, minor: 5 };
 
 /** Short text for a reward: R with two decimals, or "masked" (masked is not zero). */
+const SCORER_REVISION = /\.(\d+)$/;
+
+/** Top (passing) tier for a v4 scorer version: 3 for `.32+`, 4 by default. */
+export function v4TopTierForScorer(scorer) {
+  if (typeof scorer === "string") {
+    const match = SCORER_REVISION.exec(scorer.trim());
+    if (match && Number(match[1]) >= 32) return 3;
+  }
+  return 4;
+}
+
+/**
+ * Single frontend definition for whether a reward (or list row with v4_* fields) reached
+ * the top (passing) tier. Mirrors `v4_reward.is_top_tier` on the server.
+ */
+export function v4IsTopTier(reward) {
+  if (!reward || v4Masked(reward)) return false;
+  if (typeof reward.is_top === "boolean") return reward.is_top;
+  if (typeof reward.v4_is_top === "boolean") return reward.v4_is_top;
+  const name = reward.tier_name ?? reward.v4_tier_name;
+  if (typeof name === "string" && name.trim().toLowerCase() === "pass") return true;
+  const tier = reward.tier ?? reward.v4_tier;
+  if (typeof tier === "number" && Number.isFinite(tier)) {
+    return tier >= v4TopTierForScorer(reward.scorer ?? reward.v4_scorer);
+  }
+  return false;
+}
+
 /**
  * Did the deck do the job, where a yes / no is needed (the server's v4_reward.status has the
  * same rule): only the top tier counts as done. A trajectory with a reward is judged by it,
@@ -394,7 +422,7 @@ const V4_SEVERITY_RANK = { invalid: 0, fatal: 1, major: 2, severe: 3, normal: 4,
 export function v4Status(reward) {
   if (!reward) return null;
   if (v4Masked(reward)) return "unknown";
-  return (reward.tier ?? reward.v4_tier ?? 0) >= 4 ? "pass" : "fail";
+  return v4IsTopTier(reward) ? "pass" : "fail";
 }
 
 function v4Masked(reward) {
@@ -403,14 +431,15 @@ function v4Masked(reward) {
 }
 
 /**
- * The CSS class for a reward's tier: "tier-0" … "tier-4", or "tier-masked". The reward is a
- * ladder (tier 0 scores nothing, each tier above it has its own range of R), so views show
- * the tier, not pass / fail.
+ * The CSS class for a reward's tier: "tier-0" … "tier-4", "tier-top" (for top-tier decks on
+ * ladders whose top tier is not 4, e.g. `.32` tier 3 pass), or "tier-masked".
  */
 export function tierClass(reward) {
   if (!reward) return "";
   if (v4Masked(reward)) return "tier-masked";
-  return "tier-" + Math.max(0, Math.min(4, Number(reward.tier ?? reward.v4_tier ?? 0)));
+  const tier = Math.max(0, Math.min(4, Number(reward.tier ?? reward.v4_tier ?? 0)));
+  if (v4IsTopTier(reward) && tier < 4) return "tier-top";
+  return "tier-" + tier;
 }
 
 /** "tier 2 L1 major · R 0.15", or "masked". */

@@ -19,7 +19,7 @@ export default {
   "恢复默认": "Reset to default",
   "{n} 道题": "{n} {n|task|tasks}",
   "均值 R {r}": "mean R {r}",
-  "tier 4：{n}": "tier 4: {n}",
+  "最高档：{n}": "top tier: {n}",
   "未打分": "Not scored",
   "这些 episode 既没有任务 id 也没有任务说明，无法和别的集合对齐": "These episodes have neither a task id nor a task instruction, so they cannot be matched with other collections",
   "{n} 个 episode 没有任务键，未列入": "{n} {n|episode|episodes} without a task key, not shown",

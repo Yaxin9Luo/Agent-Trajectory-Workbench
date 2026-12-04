@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 
-from trajectory_workbench import __version__
+from trajectory_workbench import __version__, digest
 from trajectory_workbench.registry import DEFAULT_REGISTRY_PATH
 from trajectory_workbench.service import WorkbenchService
 from trajectory_workbench.store import Store
@@ -18,6 +18,10 @@ from trajectory_workbench.store import Store
 
 MAX_REQUEST_BYTES = 1_048_576
 WEB_ROOT = Path(__file__).with_name("web")
+
+
+class _WorkbenchServer(ThreadingHTTPServer):
+    request_queue_size = 128
 
 
 def create_server(
@@ -80,6 +84,7 @@ def create_server(
                         reviewed=None if reviewed in (None, "") else reviewed == "1",
                         search=one("search") or None,
                         task_key=one("task_key") or None,
+                        task_id=one("task_id") or None,
                         group_key=one("group_key") or None,
                         roles=[item for item in (one("roles") or "").split(",") if item] or None,
                         episodes=one("episodes") == "1",
@@ -91,6 +96,8 @@ def create_server(
                         v4_r_min=self._float(query, "v4_r_min"),
                         v4_r_max=self._float(query, "v4_r_max"),
                         v4_check=one("v4_check") or None,
+                        v4_masked_reason=one("v4_masked_reason") or None,
+                        failure_kind=one("failure_kind") or None,
                         sort=one("sort") or "imported",
                         offset=self._int(query, "offset", 0),
                         limit=self._int(query, "limit", 100),
@@ -114,6 +121,38 @@ def create_server(
                 return self._json(service.queue(one("collection") or None, one("date") or None, self._int(query, "size", 20)))
             if path == "/api/stats":
                 return self._json(service.stats(one("collection") or None))
+            if path == "/api/stats/compare":
+                return self._json(
+                    service.stats_compare(
+                        one("a") or None,
+                        one("b") or "",
+                        shared_only=one("shared_only") == "1",
+                    )
+                )
+            if path == "/api/runs":
+                raw_names = [value for key, _, value in (pair.partition("=") for pair in parsed.query.split("&")) if key == "collections"]
+                names = [unquote_plus(item) for item in raw_names[0].split(",") if item] if raw_names else None
+                return self._json(service.run_stats(names))
+            if path == "/api/groups":
+                return self._json(
+                    service.groups(
+                        one("collection") or None,
+                        sort=one("sort") or "spread",
+                        zero_signal_only=one("zero_signal") == "1",
+                    )
+                )
+            if path in {"/api/digest", "/api/digest.md", "/api/digest.json"}:
+                fmt = "markdown" if (path.endswith(".md") or one("format") == "markdown") else "json"
+                if path == "/api/digest" and one("format") is None:
+                    fmt = "markdown"
+                result = service.collection_digest(
+                    one("collection") or "",
+                    vs=one("vs") or None,
+                    shared_only=one("shared_only") == "1",
+                    top=self._int(query, "top", 5),
+                    fmt=fmt,
+                )
+                return self._markdown(result) if fmt == "markdown" else self._json(result)
             if path == "/api/reviews/export":
                 body = service.export_reviews(one("collection") or None).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
@@ -141,6 +180,16 @@ def create_server(
                 names = [unquote_plus(item) for item in raw_names[0].split(",") if item] if raw_names else None
                 return self._json(service.matrix(names))
             raw = self._raw_parts()
+            if len(raw) == 4 and raw[:2] == ["api", "collections"] and raw[3] in {"digest", "digest.md", "digest.json"}:
+                fmt = "json" if (raw[3].endswith(".json") or one("format") == "json") else "markdown"
+                result = service.collection_digest(
+                    raw[2],
+                    vs=one("vs") or None,
+                    shared_only=one("shared_only") == "1",
+                    top=self._int(query, "top", 5),
+                    fmt=fmt,
+                )
+                return self._markdown(result) if fmt == "markdown" else self._json(result)
             if len(raw) == 5 and raw[:2] == ["api", "v4-rewards"] and raw[4] == "still":
                 # Only files under that reward's own work dir (see resolve_v4_still).
                 return self._file(service.resolve_v4_still(raw[2], raw[3], one("path") or ""))
@@ -187,15 +236,16 @@ def create_server(
                 if tail == ["annotations"]:
                     return self._json({"items": service.annotations(trajectory_id)})
                 if tail == ["excerpt.md"]:
-                    body = service.excerpt(trajectory_id, one("steps"), hide_outcome=one("hide_outcome") == "1").encode("utf-8")
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
+                    return self._markdown(service.excerpt(trajectory_id, one("steps"), hide_outcome=one("hide_outcome") == "1"))
+                if tail in (["digest"], ["digest.md"], ["digest.json"]):
+                    fmt = "json" if (tail == ["digest.json"] or one("format") == "json") else "markdown"
+                    result = service.trajectory_digest(
+                        trajectory_id,
+                        steps=one("steps"),
+                        max_chars=self._int(query, "max_chars", digest.DEFAULT_MAX_CHARS),
+                        fmt=fmt,
+                    )
+                    return self._markdown(result) if fmt == "markdown" else self._json(result)
                 if tail == ["artifacts"]:
                     return self._json(service.artifacts(trajectory_id))
                 if tail == ["artifact"]:
@@ -263,7 +313,7 @@ def create_server(
                 return self._json(service.start_reindex(str(payload.get("collection") or "")), status=HTTPStatus.ACCEPTED)
             if path == "/api/exports":
                 filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
-                allowed = {"collection", "outcome", "flag", "label", "search", "task_key", "group_key", "roles", "episodes", "ready", "issue", "jev_flag", "reviewed", "v4_tier", "v4_errors", "v4_r_min", "v4_r_max", "v4_check"}
+                allowed = {"collection", "outcome", "flag", "label", "search", "task_key", "group_key", "roles", "episodes", "ready", "issue", "jev_flag", "reviewed", "v4_tier", "v4_errors", "v4_r_min", "v4_r_max", "v4_check", "v4_masked_reason", "failure_kind"}
                 clean = {key: value for key, value in filters.items() if key in allowed}
                 if isinstance(clean.get("roles"), str):
                     clean["roles"] = [item for item in clean["roles"].split(",") if item]
@@ -412,6 +462,16 @@ def create_server(
                 self.end_headers()
                 shutil.copyfileobj(handle, self.wfile, 1 << 20)
 
+        def _markdown(self, text: str, *, status: HTTPStatus = HTTPStatus.OK) -> None:
+            body = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _json(self, payload: object, *, status: HTTPStatus = HTTPStatus.OK) -> None:
             content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -424,4 +484,4 @@ def create_server(
         def _json_error(self, status: HTTPStatus, message: str) -> None:
             self._json({"error": message}, status=status)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _WorkbenchServer((host, port), Handler)

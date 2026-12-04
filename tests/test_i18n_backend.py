@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from trajectory_workbench import harness, jev, practice, readiness, rewrite_review, signals
+from trajectory_workbench.adapters import common as adapter_common
 
 
 BACKEND = Path(__file__).parents[1] / "src" / "trajectory_workbench" / "web" / "locales" / "en" / "backend.mjs"
@@ -24,6 +25,7 @@ class BackendLabelsTest(unittest.TestCase):
             labels.update((group, label))
         for mapping in (
             signals.FLAG_LABELS,
+            adapter_common.FAILURE_KIND_LABELS,
             readiness.ISSUE_LABELS,
             practice.LEGACY_LABELS,
             practice.SEVERITIES,

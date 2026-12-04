@@ -247,6 +247,32 @@ class BehaviourTest(unittest.TestCase):
         counts = artifact.behaviour(artifact.replay(run_of(self.tools()[:1])).events, 2)
         self.assertEqual((counts["looks"], counts["cycles"], counts["changes_after_last_look"], counts["looked_after_last_change"]), (0, 0, 1, False))
 
+    def test_blind_looks_split_and_lightweight_behaviour(self) -> None:
+        run = SimpleNamespace(
+            tools=[
+                call(2, "Write", {"file_path": DECK, "content": PAGE_1}),
+                call(3, "Read", {"file_path": "/tmp/s1.png"}, text="", images=1),
+                call(4, "Edit", {"file_path": DECK, "old_string": "Cave guide", "new_string": "Cave guide v2"}),
+                call(5, "Read", {"file_path": "/tmp/s2.png"}, text="[image omitted]", images=1),
+            ],
+            messages=[
+                {"step": 1, "role": "user", "text": "Make slides", "thinking": ""},
+                {"step": 2, "role": "tool", "text": "", "thinking": "Writing deck"},
+                {"step": 3, "role": "tool", "text": "", "thinking": "Looking at s1"},
+                {"step": 4, "role": "tool", "text": "", "thinking": "Slide 1 looks clean, adjusting title."},
+                {"step": 5, "role": "tool", "text": "", "thinking": "Checking s2"},
+            ],
+            task={"deliverables": [{"path": "artifacts/slides.html"}]},
+        )
+        state = artifact.replay(run)
+        self.assertEqual([(e["step"], e["kind"]) for e in state.events], [(2, "change"), (3, "look"), (4, "change"), (5, "blind_look")])
+        counts = artifact.behaviour(state.events, 5)
+        self.assertEqual((counts["looks"], counts["blind_looks"], counts["total_looks"]), (1, 1, 2))
+        self.assertEqual((counts["cycles"], counts["changes_after_last_look"], counts["looked_after_last_change"]), (1, 1, False))
+        # Lightweight import-time calculation produces identical counts without HTML replay.
+        light = artifact.lightweight_behaviour(run)
+        self.assertEqual(light, counts)
+
 
 class CheckLinkTest(unittest.TestCase):
     def test_a_failed_check_is_traced_to_the_step_that_last_changed_its_text(self) -> None:

@@ -5,7 +5,7 @@ import { t } from "../i18n.mjs";
 
 // The deck is laid out for this viewport; the stage scales it down to the panel width.
 const STAGE = { width: 1920, height: 1080 };
-const EVENT_LABELS = { change: t("改交付物"), look: t("看图"), render: t("渲染 / 截图"), support: t("改辅助文件") };
+const EVENT_LABELS = { change: t("改交付物"), look: t("看图"), blind_look: t("看图但模型说看不到"), render: t("渲染 / 截图"), support: t("改辅助文件") };
 const OP_LABELS = { write: t("整份写入"), edit: t("编辑"), multiedit: t("多处编辑"), insert: t("插入"), patch: t("补丁"), shell: t("shell 写入"), script: t("脚本改写"), read: t("读回的内容"), delete: t("删除") };
 const SEEN = {
   never: ["bad", t("之后没再看过图")],
@@ -111,12 +111,13 @@ export function createReplay({ trajectoryId, jump, onLoaded }) {
       t("改交付物 {n} 次（{steps} 步）", { n: counts.changes, steps: counts.change_steps }),
       t("渲染 / 截图 {n} 次", { n: counts.renders }),
       t("看图 {n} 次", { n: counts.looks }),
+      counts.blind_looks ? t("看图但模型说看不到 {n} 次", { n: counts.blind_looks }) : null,
       t("看图后再改 {n} 轮", { n: counts.cycles }),
-    ];
+    ].filter(Boolean);
     const tail = !counts.changes
       ? null
       : !counts.looks
-        ? chip(t("从没看过图"), "bad")
+        ? (counts.blind_looks ? chip(t("没看到过图（{n} 次看图模型说看不到）", { n: counts.blind_looks }), "bad") : chip(t("从没看过图"), "bad"))
         : counts.changes_after_last_look
           ? chip(t("最后一次看图之后又改了 {n} 次，没再看", { n: counts.changes_after_last_look }), "warn")
           : chip(t("最后一次改动之后看过图"), "ok");

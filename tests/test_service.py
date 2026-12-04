@@ -201,6 +201,72 @@ class WorkbenchServiceTest(unittest.TestCase):
         self.assertEqual(stats["outcomes"], {"pass": 1, "fail": 1})
         self.assertEqual(stats["total"], 2)
 
+    def test_old_database_migrates_new_signal_columns_and_sorts(self) -> None:
+        import sqlite3
+        from tests.fixtures import atif_document
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            db_path = base / "legacy.db"
+            # Create a pre-D1 database without completion_tokens/context_peak/max_turn_output_tokens/thinking_ratio/loop_step_ratio/design_behaviour.
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript("""
+                CREATE TABLE sources (id TEXT PRIMARY KEY, path TEXT NOT NULL, adapter_id TEXT NOT NULL, collection TEXT NOT NULL, registered_at TEXT NOT NULL, trajectory_count INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE trajectories (
+                    id TEXT PRIMARY KEY, source_id TEXT NOT NULL, collection TEXT NOT NULL, adapter_id TEXT NOT NULL,
+                    path TEXT NOT NULL, locator TEXT, title TEXT, run_id TEXT, task_key TEXT, task_id TEXT,
+                    instruction TEXT, model TEXT, harness TEXT, group_key TEXT, group_role TEXT, segment INTEGER,
+                    outcome_status TEXT NOT NULL DEFAULT 'unknown', outcome_score REAL, outcome_reason TEXT,
+                    infra_failure INTEGER, steps INTEGER, tool_calls INTEGER, tool_errors INTEGER,
+                    duration_ms INTEGER, tokens INTEGER, flags TEXT NOT NULL DEFAULT '[]',
+                    signals TEXT NOT NULL DEFAULT '{}', jev_summary TEXT, fingerprint TEXT, imported_at TEXT NOT NULL
+                );
+                INSERT INTO trajectories (id, source_id, collection, adapter_id, path, title, imported_at)
+                VALUES ('old1', 's1', 'Legacy', 'atif', '/tmp/old', 'Old run', '2026-01-01T00:00:00Z');
+            """)
+            conn.commit()
+            conn.close()
+
+            store = Store(db_path)
+            self.addCleanup(store.close)
+            cols = {row[1] for row in store._db.execute("PRAGMA table_info(trajectories)")}
+            for col in ("completion_tokens", "context_peak", "max_turn_output_tokens", "thinking_ratio", "loop_step_ratio", "design_behaviour"):
+                self.assertIn(col, cols)
+
+            # Import two ATIF trials with different tokens, duration and thinking_ratio and verify sorting + flag filtering.
+            service = WorkbenchService(store, analyzer=NoJev(), reviewer="tester")
+            for name, out_toks, thinking, dur_s, truncated in (
+                ("a_run", 2000, "x" * 20, 10, False),
+                ("b_run", 9000, "y" * 500, 50, True),
+            ):
+                doc = atif_document()
+                doc["subagent_trajectories"] = []
+                doc["trajectory_id"] = name
+                doc["final_metrics"] = {"total_prompt_tokens": 10000, "total_completion_tokens": out_toks}
+                doc["steps"] = [
+                    {"step_id": 1, "source": "user", "message": "Make slides.\nInput file inventory (JSON): []\nDeliver at /workspace/output/slides.html", "timestamp": "2026-09-03T00:00:00Z"},
+                    {"step_id": 2, "source": "agent", "message": "Done.", "reasoning_content": thinking, "timestamp": f"2026-09-03T00:00:{dur_s:02d}Z",
+                     "metrics": {"prompt_tokens": 10000, "completion_tokens": out_toks},
+                     "extra": {"stop_reason": "max_tokens" if truncated else "end_turn"}},
+                ]
+                write_json(base / "runs" / name / "agent" / "trajectory.json", doc)
+                write_json(base / "runs" / name / "result.json", {"task_name": name, "verifier_result": {"rewards": {"reward": 0.0}}})
+            service.import_path(str(base / "runs"), "New")
+
+            by_comp = service.list_trajectories(collection="New", sort="completion_tokens")["items"]
+            self.assertEqual([r["run_id"] for r in by_comp], ["b_run", "a_run"])
+            by_dur = service.list_trajectories(collection="New", sort="duration")["items"]
+            self.assertEqual([r["run_id"] for r in by_dur], ["b_run", "a_run"])
+            by_think = service.list_trajectories(collection="New", sort="thinking_ratio")["items"]
+            self.assertEqual([r["run_id"] for r in by_think], ["b_run", "a_run"])
+            by_tok = service.list_trajectories(collection="New", sort="tokens")["items"]
+            self.assertEqual([r["run_id"] for r in by_tok], ["b_run", "a_run"])
+            only_trunc = service.list_trajectories(collection="New", flag="output_truncated")["items"]
+            self.assertEqual([r["run_id"] for r in only_trunc], ["b_run"])
+            self.assertEqual(only_trunc[0]["completion_tokens"], 9000)
+            self.assertEqual(only_trunc[0]["context_peak"], 10000)
+            self.assertEqual(only_trunc[0]["max_turn_output_tokens"], 9000)
+
 
 def edit_sample(sample_id: str, *, task: str | None, calls: list[tuple[str, str, dict]], tag: dict | None = None) -> dict:
     """A chat sample whose assistant makes the given (call id, tool, input) calls and stops."""

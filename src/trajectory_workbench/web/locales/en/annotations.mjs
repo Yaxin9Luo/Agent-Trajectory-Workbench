@@ -13,4 +13,5 @@ export default {
   "下载 .md": "Download .md",
   "导出片段": "Export excerpt",
   "不写评分": "Leave out the grade",
+  "Agent 批注 · {name}": "Agent note · {name}",
 };

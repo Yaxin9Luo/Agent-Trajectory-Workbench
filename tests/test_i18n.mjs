@@ -145,6 +145,16 @@ test("tb() translates server sentences that carry numbers and names", () => {
       "1 处改动判错": "1 change judged wrong",
       "1/1 段正文换成另一种语言": "1 of 1 text segment switches to another language",
       "无法比较：原始集合里没有这条样本": "Cannot compare: this sample is not in the original collection",
+      "2 次看图模型说看不到（关键词匹配；其余看图 0 次）": "2 looks the model says it cannot see (keyword match; 0 other)",
+      "1/2 个声明附件未读到：data.csv": "1 of 2 declared attachments unreadable: data.csv",
+      "3 轮输出被长度上限截断": "3 turns truncated at output token limit",
+      "4 次工具调用访问外网": "4 tool calls accessed external network",
+      "无新信息重复 3 次（结果有变化的重复 1 次）": "3 no-new-info repeats (1 with changed results)",
+      "单步重复最高 42% · 跨步复读 2 段": "Within-step repetition up to 42% · 2 cross-step repeated paragraphs",
+      "同题组最高分（R 0.90 vs 最低 0.15，差 0.75）": "Highest R in group (R 0.90 vs min 0.15, spread 0.75)",
+      "v4 奖励 masked（sanity）": "v4 reward masked (sanity)",
+      "疑似提前放弃（未达最高档）：步数 4 < P10 12": "Suspected premature stop (below top tier): 4 steps < P10 12",
+      "长度超 P90（未达最高档）：步数 90 > P90 60": "Over P90 length (below top tier): 90 steps > P90 60",
     };
     for (const [source, expected] of Object.entries(cases)) assert.equal(tb(source), expected);
     // Unknown text, and anything that is not text, comes back as it was.

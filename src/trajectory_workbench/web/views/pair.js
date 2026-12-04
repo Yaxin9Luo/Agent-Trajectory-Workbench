@@ -134,36 +134,48 @@ function summaryTable(left, right, hide) {
     if (!share) return t("未跑 Jev");
     return Object.entries(share).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([key, value]) => (PHASE_LABELS[key] || key) + " " + percent(value)).join(" · ");
   };
+  const formatDelta = (a, b, kind) => {
+    if (a == null || b == null || !Number.isFinite(Number(a)) || !Number.isFinite(Number(b))) return "—";
+    const diff = Number(b) - Number(a);
+    if (diff === 0) return "0";
+    const sign = diff > 0 ? "+" : "-";
+    const abs = Math.abs(diff);
+    if (kind === "duration") return sign + formatDuration(abs);
+    if (kind === "count") return sign + formatCount(abs);
+    if (kind === "usd") return sign + "$" + abs.toFixed(2);
+    return sign + (Number.isInteger(abs) ? String(abs) : abs.toFixed(2));
+  };
   const numeric = [
-    [t("步数"), (run) => run.step_index.length, "low"],
-    [t("工具调用"), (run) => run.metrics.tool_calls, "low"],
-    [t("工具报错"), (run) => run.metrics.tool_errors, "low"],
-    [t("时长"), (run) => run.metrics.wall_ms ?? (run.metrics.has_clock ? run.metrics.max_offset_ms : null), "low", formatDuration],
-    ["tokens", (run) => run.metrics.total_tokens, "low", formatCount],
-    [t("费用"), (run) => run.metrics.total_cost_usd, "low", (value) => (value == null ? "—" : "$" + Number(value).toFixed(2))],
+    [t("步数"), (run) => run.step_index.length, null, (value) => (value == null ? "—" : String(value)), "int"],
+    [t("工具调用"), (run) => run.metrics.tool_calls, null, (value) => (value == null ? "—" : String(value)), "int"],
+    [t("工具报错"), (run) => run.metrics.tool_errors, "low", (value) => (value == null ? "—" : String(value)), "int"],
+    [t("时长"), (run) => run.metrics.wall_ms ?? (run.metrics.has_clock ? run.metrics.max_offset_ms : null), null, formatDuration, "duration"],
+    ["tokens", (run) => run.metrics.total_tokens, null, formatCount, "count"],
+    [t("费用"), (run) => run.metrics.total_cost_usd, null, (value) => (value == null ? "—" : "$" + Number(value).toFixed(2)), "usd"],
   ];
   const reward = (run) => (hide(run) ? null : run.v4_reward);
   const rewardCell = (run) =>
     hide(run) ? t("隐藏") : run.v4_reward ? h("span", { class: "chip v4-badge " + tierClass(run.v4_reward) }, tierText(run.v4_reward)) : t("未打分");
   const r = (run) => (reward(run) && !reward(run).masked ? reward(run).R : null);
   const higher = r(left) != null && r(right) != null && r(left) !== r(right) ? (r(left) > r(right) ? "a" : "b") : null;
+  const rDelta = r(left) != null && r(right) != null ? formatDelta(r(left), r(right), "num") : "—";
   const failedIds = (run) => new Set((reward(run)?.failed || []).map((item) => item.id));
   const only = (mine, other) => [...mine].filter((id) => !other.has(id)).sort().join(t("、")) || "—";
   const [failedLeft, failedRight] = [failedIds(left), failedIds(right)];
   const rows = [
-    [t("哪一条"), rolloutName(left), rolloutName(right)],
+    [t("哪一条"), rolloutName(left), rolloutName(right), ""],
     ...(left.v4_reward || right.v4_reward
       ? [
-          [t("奖励"), h("span", { class: higher === "a" ? "better" : "" }, rewardCell(left), higher === "a" ? " ▲ " + t("分高") : ""), h("span", { class: higher === "b" ? "better" : "" }, rewardCell(right), higher === "b" ? " ▲ " + t("分高") : "")],
-          [t("只在这一侧失败的检查项"), only(failedLeft, failedRight), only(failedRight, failedLeft)],
-          [t("两侧都失败的检查项"), [...failedLeft].filter((id) => failedRight.has(id)).sort().join(t("、")) || "—", ""],
+          [t("奖励"), h("span", { class: higher === "a" ? "better" : "" }, rewardCell(left), higher === "a" ? " ▲ " + t("分高") : ""), h("span", { class: higher === "b" ? "better" : "" }, rewardCell(right), higher === "b" ? " ▲ " + t("分高") : ""), rDelta],
+          [t("只在这一侧失败的检查项"), only(failedLeft, failedRight), only(failedRight, failedLeft), ""],
+          [t("两侧都失败的检查项"), [...failedLeft].filter((id) => failedRight.has(id)).sort().join(t("、")) || "—", "", ""],
         ]
-      : [[t("评分"), outcome(left), outcome(right)]]),
-    [t("模型 / 集合"), [left.meta?.model, left.collection].filter(Boolean).join(" · "), [right.meta?.model, right.collection].filter(Boolean).join(" · ")],
+      : [[t("评分"), outcome(left), outcome(right), ""]]),
+    [t("模型 / 集合"), [left.meta?.model, left.collection].filter(Boolean).join(" · "), [right.meta?.model, right.collection].filter(Boolean).join(" · "), ""],
   ];
-  const table = h("table", { class: "compare-table" }, h("tr", {}, h("th", {}, ""), h("th", {}, t("左")), h("th", {}, t("右"))));
-  rows.forEach(([label, a, b]) => table.append(h("tr", {}, h("td", { class: "label" }, label), h("td", {}, a), h("td", {}, b))));
-  numeric.forEach(([label, read, better, format = (value) => (value == null ? "—" : String(value))]) => {
+  const table = h("table", { class: "compare-table" }, h("tr", {}, h("th", {}, ""), h("th", {}, t("左")), h("th", {}, t("右")), h("th", { class: "num" }, t("差值 (右 − 左)"))));
+  rows.forEach(([label, a, b, delta]) => table.append(h("tr", {}, h("td", { class: "label" }, label), h("td", {}, a), h("td", {}, b), h("td", { class: "num muted" }, delta))));
+  numeric.forEach(([label, read, better, format = (value) => (value == null ? "—" : String(value)), deltaKind = "int"]) => {
     const a = read(left);
     const b = read(right);
     const lower = a != null && b != null && a !== b ? (a < b ? "a" : "b") : null;
@@ -173,12 +185,13 @@ function summaryTable(left, right, hide) {
         {},
         h("td", { class: "label" }, label),
         h("td", { class: lower === "a" && better === "low" ? "better" : "" }, format(a)),
-        h("td", { class: lower === "b" && better === "low" ? "better" : "" }, format(b))
+        h("td", { class: lower === "b" && better === "low" ? "better" : "" }, format(b)),
+        h("td", { class: "num muted" }, formatDelta(a, b, deltaKind))
       )
     );
   });
-  table.append(h("tr", {}, h("td", { class: "label" }, t("规则信号")), h("td", {}, flags(left)), h("td", {}, flags(right))));
-  table.append(h("tr", {}, h("td", { class: "label" }, t("Jev 阶段占比")), h("td", {}, phases(left)), h("td", {}, phases(right))));
+  table.append(h("tr", {}, h("td", { class: "label" }, t("规则信号")), h("td", {}, flags(left)), h("td", {}, flags(right)), h("td", {}, "")));
+  table.append(h("tr", {}, h("td", { class: "label" }, t("Jev 阶段占比")), h("td", {}, phases(left)), h("td", {}, phases(right)), h("td", {}, "")));
 
   const counts = (run) => {
     const result = new Map();

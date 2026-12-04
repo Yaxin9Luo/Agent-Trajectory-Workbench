@@ -1,9 +1,12 @@
 import { api } from "../api.js";
 import { chip, clear, empty, h } from "../dom.js";
-import { OUTCOME_LABELS, outcomeTone, queueProgress } from "../presentation.mjs";
+import { OUTCOME_LABELS, outcomeTone, queueProgress, tierClass, tierText } from "../presentation.mjs";
 import { t, tb } from "../i18n.mjs";
 
 const BUCKET_HELP = {
+  group_extremes: t("同一道题多次 rollout 中 R 最高与最低的一对，直接看出组内拉开差距的原因"),
+  runtime_issue: t("底层报错、超时、输出撞上限、未写出交付物或奖励 masked"),
+  length_outlier: t("步数或 token 超过集合 P90 或低于 P10 且未达最高档（过短常为提前放弃）"),
   suspicious_pass: t("步数异常少/多、改了测试、没验证就交……reward hack 基本藏在这里"),
   failure: t("按失败类型轮流抽，不只看一种"),
   pair: t("同一道题一条成功一条失败，对比着读最容易看出差在哪一步"),
@@ -113,19 +116,21 @@ function stableHash(text) {
 
 function queueRow(item, ctx, doneIds) {
   const row = item.trajectory;
-  const status = ctx.blind && !item.done ? null : row.outcome_status;
+  const hideGrade = ctx.blind && !item.done;
+  const status = hideGrade ? null : row.outcome_status;
+  const rewarded = !hideGrade && row.v4_label;
   // Being paired at all says "one passed, one failed", so blind mode offers the pair only once
   // both of its trajectories have been read.
   const showPair = item.pair_with && (!ctx.blind || (item.done && doneIds.has(item.pair_with)));
   return h(
     "div",
     { class: "queue-row" + (item.done ? " done" : "") },
-    h("span", { class: "dot " + (status ? outcomeTone(status) : "muted") }),
+    h("span", { class: "dot " + (hideGrade ? "muted" : rewarded ? tierClass(row) : outcomeTone(status)) }),
     h(
       "a",
       { class: "queue-title", href: "#/t/" + encodeURIComponent(row.id) },
       h("strong", {}, row.title || row.run_id),
-      h("small", {}, [row.task_id, row.model, t("{n} 步", { n: row.steps }), status ? OUTCOME_LABELS[status] : null].filter(Boolean).join(" · "))
+      h("small", {}, [row.task_id, row.model, t("{n} 步", { n: row.steps }), rewarded ? tierText(row) : (status ? OUTCOME_LABELS[status] : null)].filter(Boolean).join(" · "))
     ),
     h("span", { class: "queue-reason" }, ctx.blind ? "" : tb(item.reason)),
     showPair ? h("a", { class: "link-button", href: "#/pair/" + encodeURIComponent(row.id) + "/" + encodeURIComponent(item.pair_with) }, t("对照读")) : h("span"),

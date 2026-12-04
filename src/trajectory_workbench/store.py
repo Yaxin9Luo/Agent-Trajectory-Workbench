@@ -16,6 +16,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from trajectory_workbench import v4_reward
+
+
+def _sql_v4_is_top_tier(masked: Any, r_value: Any, tier: Any, tier_name: Any, scorer: Any) -> int:
+    return int(
+        v4_reward.is_top_tier(
+            {"masked": bool(masked), "R": r_value, "tier": tier, "tier_name": tier_name, "scorer": scorer}
+        )
+    )
+
 
 DEFAULT_DB_PATH = Path.home() / ".agent-trajectory-workbench" / "workbench.db"
 
@@ -49,6 +59,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
     outcome_score REAL,
     outcome_reason TEXT,
     infra_failure INTEGER,
+    failure_kind TEXT,
     steps INTEGER,
     tool_calls INTEGER,
     tool_errors INTEGER,
@@ -69,7 +80,13 @@ CREATE TABLE IF NOT EXISTS trajectories (
     tool_stats TEXT,
     error_templates TEXT,
     readiness TEXT,
-    ready INTEGER
+    ready INTEGER,
+    completion_tokens INTEGER,
+    context_peak INTEGER,
+    max_turn_output_tokens INTEGER,
+    thinking_ratio REAL,
+    loop_step_ratio REAL,
+    design_behaviour TEXT
 );
 CREATE INDEX IF NOT EXISTS trajectories_collection ON trajectories(collection);
 CREATE INDEX IF NOT EXISTS trajectories_task ON trajectories(task_key);
@@ -197,12 +214,17 @@ V4_MATCH = (
 # The reward is a ladder: tier 0 scores nothing and each tier above it has its own range of
 # R, so the tier is what is shown. Where a yes / no is needed (did it do the job?), only the
 # top tier counts as done. v4_reward.status holds the same rule for Python.
+V4_IS_TOP = "v4_is_top_tier(v.masked, v.r_value, v.tier, v.tier_name, json_extract(v.payload, '$.scorer'))"
 V4_STATUS = (
-    "CASE WHEN v.rowid IS NULL THEN NULL WHEN v.masked THEN 'unknown' WHEN v.tier >= 4 THEN 'pass' ELSE 'fail' END"
+    f"CASE WHEN v.rowid IS NULL THEN NULL WHEN v.masked OR v.r_value IS NULL THEN 'unknown' "
+    f"WHEN {V4_IS_TOP} THEN 'pass' ELSE 'fail' END"
 )
 V4_SELECT = (
     "v.label AS v4_label, v.tier AS v4_tier, v.tier_name AS v4_tier_name, v.r_value AS v4_r, "
-    f"v.masked AS v4_masked, v.seconds AS v4_seconds, v.has_errors AS v4_errors, {V4_STATUS} AS v4_status"
+    "v.masked AS v4_masked, v.seconds AS v4_seconds, v.has_errors AS v4_errors, "
+    f"json_extract(v.payload, '$.scorer') AS v4_scorer, "
+    f"CASE WHEN v.rowid IS NULL THEN NULL ELSE {V4_IS_TOP} END AS v4_is_top, "
+    f"{V4_STATUS} AS v4_status"
 )
 
 FTS_SCHEMA = (
@@ -213,10 +235,11 @@ FTS_SCHEMA = (
 TRAJECTORY_COLUMNS = (
     "id, source_id, collection, adapter_id, path, locator, title, run_id, task_key, task_id, "
     "instruction, model, harness, group_key, group_role, segment, outcome_status, "
-    "outcome_score, outcome_reason, infra_failure, steps, tool_calls, tool_errors, "
+    "outcome_score, outcome_reason, infra_failure, failure_kind, steps, tool_calls, tool_errors, "
     "duration_ms, tokens, flags, signals, jev_summary, fingerprint, imported_at, "
     "self_key, parent_key, parent_call_id, episode_head, episode, extra, spawn_calls, "
-    "tool_stats, error_templates, readiness, ready"
+    "tool_stats, error_templates, readiness, ready, completion_tokens, context_peak, "
+    "max_turn_output_tokens, thinking_ratio, loop_step_ratio, design_behaviour"
 )
 # Columns added after the first release; older databases get them on open.
 ADDED_COLUMNS = {
@@ -231,10 +254,17 @@ ADDED_COLUMNS = {
     "error_templates": "TEXT",
     "readiness": "TEXT",
     "ready": "INTEGER",
+    "completion_tokens": "INTEGER",
+    "context_peak": "INTEGER",
+    "max_turn_output_tokens": "INTEGER",
+    "thinking_ratio": "REAL",
+    "loop_step_ratio": "REAL",
+    "design_behaviour": "TEXT",
+    "failure_kind": "TEXT",
 }
 JSON_COLUMNS = {
     "flags", "signals", "locator", "jev_summary", "episode", "extra", "spawn_calls", "tool_stats",
-    "error_templates", "readiness",
+    "error_templates", "readiness", "design_behaviour",
 }
 ROLE_ORDER = {"main": 0, "segment": 1, "subagent": 2}
 REVIEW_FIELDS = (
@@ -292,10 +322,12 @@ class Store:
         # rather than failing after the default 5 s.
         self._db = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
+        self._db.create_function("v4_is_top_tier", 5, _sql_v4_is_top_tier, deterministic=True)
         with self._locked():
             self._db.execute("PRAGMA journal_mode=WAL")
             existing = {row[1] for row in self._db.execute("PRAGMA table_info(trajectories)")}
             migrated = False
+            added_failure_kind = False
             review_columns = {row[1] for row in self._db.execute("PRAGMA table_info(reviews)")}
             if review_columns and "label_details" not in review_columns:
                 self._db.execute("ALTER TABLE reviews ADD COLUMN label_details TEXT")
@@ -304,6 +336,10 @@ class Store:
                     if column not in existing:
                         self._db.execute(f"ALTER TABLE trajectories ADD COLUMN {column} {kind}")
                         migrated = True
+                        if column == "failure_kind":
+                            added_failure_kind = True
+            if added_failure_kind:
+                self._backfill_failure_kind()
             # An RL run scores several rollouts of one task under one label, each with its
             # own runs_root; indexes made before that had (label, task_id) as the key.
             old_key = [row[1] for row in self._db.execute("PRAGMA table_info(v4_rewards)") if row[5]]
@@ -327,6 +363,22 @@ class Store:
             # fields appear after the next import of each source).
             for (name,) in self._db.execute("SELECT DISTINCT collection FROM trajectories").fetchall():
                 self.rebuild_episodes(name)
+
+    def _backfill_failure_kind(self) -> None:
+        """Populate `failure_kind` on existing rows from stored `outcome_reason`."""
+        from trajectory_workbench.adapters.common import classify_reason
+
+        rows = self._db.execute(
+            "SELECT id, outcome_status, outcome_reason FROM trajectories "
+            "WHERE failure_kind IS NULL AND outcome_reason IS NOT NULL AND outcome_status != 'pass'"
+        ).fetchall()
+        updates = []
+        for row in rows:
+            classified = classify_reason(row["outcome_reason"])
+            if classified and classified.get("kind"):
+                updates.append((classified["kind"], row["id"]))
+        if updates:
+            self._db.executemany("UPDATE trajectories SET failure_kind = ? WHERE id = ?", updates)
 
     def close(self) -> None:
         with self._locked():
@@ -414,7 +466,8 @@ class Store:
                 dict(row)
                 for row in self._db.execute(
                     "SELECT id, group_key, group_role, segment, run_id, self_key, parent_key, steps, "
-                    "tool_calls, tool_errors, tokens, duration_ms, signals, readiness FROM trajectories "
+                    "tool_calls, tool_errors, tokens, duration_ms, completion_tokens, context_peak, "
+                    "max_turn_output_tokens, thinking_ratio, signals, readiness FROM trajectories "
                     "WHERE collection = ?",
                     (collection,),
                 )
@@ -450,7 +503,7 @@ class Store:
                 suppressed = []
                 continued = row in threads and row is not threads[-1]
                 if continued:
-                    suppressed.append("no_verify")
+                    suppressed.extend(("no_verify", "claim_all_passed", "blind_undisclosed"))
                 readiness = row["readiness"]
                 if readiness:
                     # A segment that compaction cut off is expected to end mid-task.
@@ -465,6 +518,12 @@ class Store:
                 bucket.extend(flag for flag in row["flags"] if flag not in bucket)
             summary = None
             if len(members) > 1 or head.get("group_key") or head.get("self_key"):
+                t_chars = sum((r["signals"].get("values") or {}).get("thinking_chars") or 0 for r in threads)
+                a_chars = sum((r["signals"].get("values") or {}).get("assistant_chars") or 0 for r in threads)
+                ep_thinking_ratio = round(t_chars / (t_chars + a_chars), 4) if (t_chars + a_chars) > 0 else head.get("thinking_ratio")
+                comp_vals = [r["completion_tokens"] for r in members if r.get("completion_tokens") is not None]
+                ctx_vals = [r["context_peak"] for r in members if r.get("context_peak") is not None]
+                turn_vals = [r["max_turn_output_tokens"] for r in members if r.get("max_turn_output_tokens") is not None]
                 summary = {
                     "key": key,
                     "members": len(members),
@@ -477,6 +536,10 @@ class Store:
                     "tool_calls": sum(r["tool_calls"] or 0 for r in members),
                     "tool_errors": sum(r["tool_errors"] or 0 for r in members),
                     "tokens": sum(r["tokens"] or 0 for r in members) or None,
+                    "completion_tokens": sum(comp_vals) if comp_vals else None,
+                    "context_peak": max(ctx_vals) if ctx_vals else None,
+                    "max_turn_output_tokens": max(turn_vals) if turn_vals else None,
+                    "thinking_ratio": ep_thinking_ratio,
                     "duration_ms": sum(r["duration_ms"] or 0 for r in threads) or None,
                     "flags": flags["threads"],
                     "subagent_flags": flags["subagents"],
@@ -623,6 +686,7 @@ class Store:
         reviewer: str = "me",
         search: str | None = None,
         task_key: str | None = None,
+        task_id: str | None = None,
         group_key: str | None = None,
         roles: Iterable[str] | None = None,
         episodes: bool = False,
@@ -634,6 +698,8 @@ class Store:
         v4_r_min: float | None = None,
         v4_r_max: float | None = None,
         v4_check: str | None = None,
+        v4_masked_reason: str | None = None,
+        failure_kind: str | None = None,
         sort: str = "imported",
         offset: int = 0,
         limit: int | None = 100,
@@ -671,16 +737,18 @@ class Store:
                 clauses.append("EXISTS (SELECT 1 FROM trajectories m WHERE m.id = t.id AND " + flagged + ")")
             params.append(jev_flag)
         if flag:
-            if episodes:
-                # An episode matches when any member has the flag (subagent-only flags too).
-                clauses.append(
-                    "(EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(t.episode, '$.flags'), t.flags)) WHERE json_each.value = ?) "
-                    "OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(t.episode, '$.subagent_flags'), '[]')) WHERE json_each.value = ?))"
-                )
-                params.extend([flag, flag])
-            else:
-                clauses.append("EXISTS (SELECT 1 FROM json_each(t.flags) WHERE json_each.value = ?)")
-                params.append(flag)
+            flag_list = [part.strip() for part in str(flag).split(",") if part.strip()]
+            for item_flag in flag_list:
+                if episodes:
+                    # An episode matches when any member has the flag (subagent-only flags too).
+                    clauses.append(
+                        "(EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(t.episode, '$.flags'), t.flags)) WHERE json_each.value = ?) "
+                        "OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(t.episode, '$.subagent_flags'), '[]')) WHERE json_each.value = ?))"
+                    )
+                    params.extend([item_flag, item_flag])
+                else:
+                    clauses.append("EXISTS (SELECT 1 FROM json_each(t.flags) WHERE json_each.value = ?)")
+                    params.append(item_flag)
         if label:
             if episodes:
                 clauses.append("EXISTS (SELECT 1 FROM json_each(r.label_sets) a, json_each(a.value) b WHERE b.value = ?)")
@@ -700,6 +768,9 @@ class Store:
         if task_key:
             clauses.append("t.task_key = ?")
             params.append(task_key)
+        if task_id:
+            clauses.append("(t.task_id = ? OR t.task_key = ? OR substr(t.task_id, -length(?) - 1) = '/' || ?)")
+            params.extend([task_id, task_id, task_id, task_id])
         if group_key:
             clauses.append("t.group_key = ?")
             params.append(group_key)
@@ -708,9 +779,13 @@ class Store:
         elif v4_tier == "any":
             clauses.append("v.rowid IS NOT NULL")
         elif v4_tier == "masked":
-            clauses.append("v.masked = 1")
+            clauses.append("(v.masked = 1 OR (v.rowid IS NOT NULL AND v.r_value IS NULL))")
+        elif v4_tier == "top":
+            clauses.append(f"v.rowid IS NOT NULL AND v.masked = 0 AND v.r_value IS NOT NULL AND {V4_IS_TOP} = 1")
+        elif v4_tier in ("not_top", "lt4"):
+            clauses.append(f"v.rowid IS NOT NULL AND v.masked = 0 AND v.r_value IS NOT NULL AND {V4_IS_TOP} = 0")
         elif v4_tier not in (None, ""):
-            clauses.append("v.tier = ?")
+            clauses.append("v.masked = 0 AND v.r_value IS NOT NULL AND v.tier = ?")
             params.append(int(v4_tier))
         if v4_errors is not None:
             clauses.append("v.rowid IS NOT NULL AND v.has_errors = ?")
@@ -722,11 +797,36 @@ class Store:
             clauses.append("v.r_value <= ?")
             params.append(float(v4_r_max))
         if v4_check:
-            # Decks on which this reward check failed.
+            # Decks on which every listed reward check failed (comma-separated intersection).
+            for check_item in [part.strip() for part in str(v4_check).split(",") if part.strip()]:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(v.payload, '$.failed') f WHERE json_extract(f.value, '$.id') = ?)"
+                )
+                params.append(check_item)
+        if v4_masked_reason:
             clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(v.payload, '$.failed') f WHERE json_extract(f.value, '$.id') = ?)"
+                "v.masked = 1 AND ("
+                "CASE "
+                "WHEN NULLIF(TRIM(COALESCE(json_extract(v.payload, '$.failed_stage'), '')), '') IS NOT NULL "
+                "THEN TRIM(json_extract(v.payload, '$.failed_stage')) "
+                "WHEN json_extract(v.payload, '$.deck_fault') IS NOT NULL "
+                "AND json_extract(v.payload, '$.deck_fault') NOT IN ('', '[]', '{}', 0) "
+                "THEN 'deck_fault' "
+                "WHEN NULLIF(TRIM(COALESCE(json_extract(v.payload, '$.unknown[0].reason'), '')), '') IS NOT NULL "
+                "THEN TRIM(json_extract(v.payload, '$.unknown[0].reason')) "
+                "WHEN json_extract(v.payload, '$.timing.L3_dropped') = 1 THEN 'L3_dropped' "
+                "WHEN json_extract(v.payload, '$.timing.retried') = 1 THEN 'retried' "
+                "ELSE 'unknown' END) = ?"
             )
-            params.append(v4_check)
+            params.append(v4_masked_reason)
+        if failure_kind:
+            if failure_kind == "other":
+                clauses.append("t.outcome_status = 'error' AND t.failure_kind IS NULL")
+            elif failure_kind == "any":
+                clauses.append("(t.failure_kind IS NOT NULL OR t.outcome_status = 'error')")
+            else:
+                clauses.append("t.failure_kind = ?")
+                params.append(failure_kind)
         role_list = [role for role in (roles or []) if role]
         if role_list:
             clauses.append(
@@ -736,15 +836,23 @@ class Store:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         steps = "COALESCE(json_extract(t.episode, '$.steps'), t.steps)" if episodes else "t.steps"
         errors = "COALESCE(json_extract(t.episode, '$.tool_errors'), t.tool_errors)" if episodes else "t.tool_errors"
+        tokens_col = "COALESCE(json_extract(t.episode, '$.tokens'), t.tokens)" if episodes else "t.tokens"
+        completion_col = "COALESCE(json_extract(t.episode, '$.completion_tokens'), t.completion_tokens)" if episodes else "t.completion_tokens"
+        duration_col = "COALESCE(json_extract(t.episode, '$.duration_ms'), t.duration_ms)" if episodes else "t.duration_ms"
+        thinking_col = "COALESCE(json_extract(t.episode, '$.thinking_ratio'), t.thinking_ratio)" if episodes else "t.thinking_ratio"
         order = {
             "imported": "t.imported_at DESC, t.rowid",
             "steps": f"{steps} DESC",
             "errors": f"{errors} DESC",
+            "tokens": f"{tokens_col} IS NULL, {tokens_col} DESC, t.rowid",
+            "completion_tokens": f"{completion_col} IS NULL, {completion_col} DESC, t.rowid",
+            "duration": f"{duration_col} IS NULL, {duration_col} DESC, t.rowid",
+            "thinking_ratio": f"{thinking_col} IS NULL, {thinking_col} DESC, t.rowid",
             "title": "t.title",
             # Trajectories without a v4 reward (and masked R) sort last either way.
             "v4_r": "v.r_value IS NULL, v.r_value DESC, t.rowid",
             "v4_r_asc": "v.r_value IS NULL, v.r_value, t.rowid",
-            "v4_tier": "v.tier IS NULL, v.tier DESC, v.r_value DESC, t.rowid",
+            "v4_tier": f"v.tier IS NULL, v.masked, {V4_IS_TOP} DESC, v.tier DESC, v.r_value DESC, t.rowid",
             "v4_seconds": "v.seconds IS NULL, v.seconds DESC, t.rowid",
             "task": "t.task_key, t.group_key, t.segment",
             "episode": "t.group_key, CASE COALESCE(t.group_role, 'main') WHEN 'main' THEN 0 WHEN 'segment' THEN 1 ELSE 2 END, t.segment, t.run_id",
@@ -843,7 +951,7 @@ class Store:
                     item[key] = json.loads(item[key])
                 except json.JSONDecodeError:
                     pass
-        for key in ("infra_failure", "ready", "v4_masked", "v4_errors"):
+        for key in ("infra_failure", "ready", "v4_masked", "v4_errors", "v4_is_top"):
             if item.get(key) is not None:
                 item[key] = bool(item[key])
         return item
@@ -900,16 +1008,128 @@ class Store:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def v4_rewards_all(self) -> list[dict[str, Any]]:
+        """Every v4 reward row in match-precedence order (latest import, then label)."""
+        with self._locked():
+            rows = self._db.execute(
+                "SELECT label, task_id, runs_root, r_value, masked, tier, tier_name, seconds, has_errors, payload "
+                "FROM v4_rewards ORDER BY imported_at DESC, label"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def match_v4_rewards(
+        trajectories: list[dict[str, Any]], rewards: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """O(N + M) equivalent of `V4_MATCH` for batch stats and run views.
+
+        Returns `{trajectory_id: reward_row}` (with `payload` still as JSON string or dict
+        as supplied in `rewards`)."""
+        if not trajectories or not rewards:
+            return {}
+        by_task: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for rank, rw in enumerate(rewards):
+            tid = rw.get("task_id")
+            if tid:
+                by_task.setdefault(tid, []).append((rank, rw))
+        if not by_task:
+            return {}
+        matched: dict[str, dict[str, Any]] = {}
+        for row in trajectories:
+            t_tid = row.get("task_id")
+            if not t_tid:
+                continue
+            t_path = row.get("path") or ""
+            # Exact task_id or any suffix after '/' (same rule as store.V4_TASK).
+            candidates = [t_tid]
+            pos = t_tid.find("/")
+            while pos >= 0:
+                candidates.append(t_tid[pos + 1 :])
+                pos = t_tid.find("/", pos + 1)
+            best_rank = None
+            best_rw = None
+            for cand in candidates:
+                bucket = by_task.get(cand)
+                if not bucket:
+                    continue
+                for rank, rw in bucket:
+                    if best_rank is not None and rank >= best_rank:
+                        break
+                    root = rw["runs_root"]
+                    if t_path == root or (len(t_path) > len(root) and t_path.startswith(root) and t_path[len(root)] == "/"):
+                        best_rank = rank
+                        best_rw = rw
+                        break
+            if best_rw is not None:
+                matched[row["id"]] = best_rw
+        return matched
+
+    def episode_stats_rows(self, collections: list[str] | None = None) -> list[dict[str, Any]]:
+        """Episode head rows with only the columns stats / compare / run views need
+        (avoids reading and decoding the full `signals`, `readiness` and `instruction` blobs)."""
+        sql = (
+            "SELECT id, collection, path, title, run_id, task_key, task_id, outcome_status, outcome_reason, "
+            "infra_failure, failure_kind, steps, tool_calls, tool_errors, duration_ms, tokens, "
+            "completion_tokens, context_peak, max_turn_output_tokens, thinking_ratio, "
+            "loop_step_ratio, flags, episode, design_behaviour, jev_summary, imported_at, "
+            "COALESCE(json_extract(signals, '$.values.sandbox_slides_task'), 0) AS sandbox_slides_task "
+            "FROM trajectories WHERE episode_head = 1"
+        )
+        params: list[Any] = []
+        if collections is not None:
+            names = [c for c in collections if c]
+            if not names:
+                return []
+            marks = ", ".join("?" for _ in names)
+            sql += f" AND collection IN ({marks})"
+            params.extend(names)
+        with self._locked():
+            rows = self._db.execute(sql, params).fetchall()
+        out = []
+        for row in rows:
+            item = self._decode(row)
+            item["sandbox_slides_task"] = bool(item.get("sandbox_slides_task"))
+            out.append(item)
+        return out
+
+    def episode_head_map(self, collection: str | None = None) -> dict[str, str]:
+        """Map every trajectory id to its episode head id (lightweight, no JSON decoding)."""
+        sql = "SELECT id, collection, group_key, episode_head FROM trajectories"
+        params: tuple[Any, ...] = ()
+        if collection:
+            sql += " WHERE collection = ?"
+            params = (collection,)
+        with self._locked():
+            rows = self._db.execute(sql, params).fetchall()
+        heads: dict[tuple[str, str], str] = {}
+        for row in rows:
+            if row["episode_head"]:
+                heads[(row["collection"], row["group_key"] or row["id"])] = row["id"]
+        return {row["id"]: heads.get((row["collection"], row["group_key"] or row["id"]), row["id"]) for row in rows}
+
+    def episode_head_paths(self) -> list[dict[str, Any]]:
+        """Minimal columns of every episode head for auto-detecting RL runs."""
+        with self._locked():
+            rows = self._db.execute(
+                "SELECT id, collection, task_id, path FROM trajectories WHERE episode_head = 1"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def v4_decks(self, collection: str | None = None) -> list[dict[str, Any]]:
         """The reward of every episode that has one: [{id, reward}], one per episode head."""
         with self._locked():
-            rows = self._db.execute(
-                "SELECT t.id, v.payload FROM trajectories t "
-                f"JOIN v4_rewards v ON v.rowid = {V4_MATCH} WHERE t.episode_head = 1"
-                + (" AND t.collection = ?" if collection else ""),
+            rewards = self._db.execute(
+                "SELECT label, task_id, runs_root, payload FROM v4_rewards ORDER BY imported_at DESC, label"
+            ).fetchall()
+            if not rewards:
+                return []
+            trajs = self._db.execute(
+                "SELECT id, task_id, path FROM trajectories WHERE episode_head = 1"
+                + (" AND collection = ?" if collection else ""),
                 (collection,) if collection else (),
             ).fetchall()
-        return [{"id": row["id"], "reward": json.loads(row["payload"])} for row in rows]
+        matched = self.match_v4_rewards([dict(r) for r in trajs], [dict(r) for r in rewards])
+        return [{"id": tid, "reward": json.loads(rw["payload"])} for tid, rw in matched.items()]
 
     def v4_labels(self) -> list[dict[str, Any]]:
         with self._locked():
@@ -1071,7 +1291,8 @@ class Store:
     def delete_annotation(self, trajectory_id: str, reviewer: str, annotation_id: int) -> None:
         with self._locked():
             cursor = self._db.execute(
-                "DELETE FROM annotations WHERE id = ? AND trajectory_id = ? AND reviewer = ?", (annotation_id, trajectory_id, reviewer)
+                "DELETE FROM annotations WHERE id = ? AND trajectory_id = ? AND (reviewer = ? OR reviewer LIKE 'agent:%')",
+                (annotation_id, trajectory_id, reviewer),
             )
             self._db.commit()
         if cursor.rowcount == 0:

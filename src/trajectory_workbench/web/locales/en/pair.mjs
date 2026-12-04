@@ -42,6 +42,7 @@ export default {
   "模型 / 集合": "Model / collection",
   "左": "Left",
   "右": "Right",
+  "差值 (右 − 左)": "Delta (R − L)",
   "规则信号": "Rule signals",
   "Jev 阶段占比": "Jev phase share",
   "工具用量差异：": "Tool use differences:",

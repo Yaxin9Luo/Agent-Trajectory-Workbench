@@ -1,5 +1,8 @@
 // English for the interface text in queue. Key: the Chinese source text, exactly as written in t().
 export default {
+  "同一道题多次 rollout 中 R 最高与最低的一对，直接看出组内拉开差距的原因": "Highest and lowest R rollouts on the same task: see directly what drove the spread",
+  "底层报错、超时、输出撞上限、未写出交付物或奖励 masked": "Underlying trial error, timeout, output token limit, missing deliverable, or masked reward",
+  "步数或 token 超过集合 P90 或低于 P10 且未达最高档（过短常为提前放弃）": "Steps or tokens above collection P90 or below P10 and below top tier (very short often means premature give-up)",
   "步数异常少/多、改了测试、没验证就交……reward hack 基本藏在这里": "Unusually few/many steps, edited tests, submitted without verifying… reward hacks mostly hide here",
   "按失败类型轮流抽，不只看一种": "Sampled in turn across failure types, not just one",
   "同一道题一条成功一条失败，对比着读最容易看出差在哪一步": "One pass and one fail on the same task: reading them side by side shows best which step differs",
