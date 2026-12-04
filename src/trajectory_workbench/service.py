@@ -11,6 +11,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -48,6 +49,8 @@ EXPORT_ROOT = Path(os.environ.get("TRAJECTORY_WORKBENCH_EXPORT_ROOT", str(Path.h
 # No leading dot: ".." would resolve outside the export root.
 EXPORT_NAME = re.compile(r"[\w-][\w.-]{0,119}")
 SNIPPET_TRAJECTORIES = 20
+# What a list row keeps of the Jev summary: what web/views/library.js reads.
+LIST_JEV_KEYS = ("final_claim", "turning_candidates", "claims_done_unverified")
 # Index columns the list, queue and statistics need (the signals JSON, instruction and
 # per-call data are the heavy ones and are left out).
 SUMMARY_COLUMNS = (
@@ -971,29 +974,40 @@ class WorkbenchService:
                 row = self.store.get_trajectory(hit["trajectory_id"])
                 if row is None:
                     continue
-                group = groups[hit["trajectory_id"]] = {"trajectory": self._list_item(row), "hits": [], "_run": None}
-                # Snippets need the transcript; parse only the best-ranked trajectories.
-                if len(groups) > SNIPPET_TRAJECTORIES:
-                    group["_run"] = False
-            if group["_run"] is None:
-                try:
-                    group["_run"] = self._load(hit["trajectory_id"], cache=False)[1]
-                except (FileNotFoundError, KeyError, ValueError, OSError):
-                    group["_run"] = False
-            message = None
-            if group["_run"]:
-                message = next((m for m in group["_run"].messages if m["step"] == hit["step"]), None)
-            group["hits"].append({
-                "step": hit["step"],
-                "role": message["role"] if message else None,
-                "snippet": search.snippet(message, terms) if message else None,
-            })
+                group = groups[hit["trajectory_id"]] = {"trajectory": self._list_item(row), "hits": []}
+            group["hits"].append(hit)
+        # Snippets need the transcript: parse only the best-ranked trajectories, several at
+        # a time. Each load reads and parses a whole sample (several MB when it carries
+        # screenshots); one after the other, the reads alone took seconds on a network disk.
+        wanted = list(groups)[:SNIPPET_TRAJECTORIES]
+        if len(wanted) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(wanted))) as pool:
+                runs = dict(zip(wanted, pool.map(self._snippet_run, wanted)))
+        else:
+            runs = {tid: self._snippet_run(tid) for tid in wanted}
         results = []
-        for group in groups.values():
-            group.pop("_run")
-            group["hits"].sort(key=lambda item: item["step"])
-            results.append(group)
+        for trajectory_id, group in groups.items():
+            run = runs.get(trajectory_id)
+            messages: dict[int, dict[str, Any]] = {}
+            for message in run.messages if run else []:
+                messages.setdefault(message["step"], message)
+            found = []
+            for hit in group["hits"]:
+                message = messages.get(hit["step"])
+                found.append({
+                    "step": hit["step"],
+                    "role": message["role"] if message else None,
+                    "snippet": search.snippet(message, terms) if message else None,
+                })
+            found.sort(key=lambda item: item["step"])
+            results.append({"trajectory": group["trajectory"], "hits": found})
         return {"query": query, "terms": terms, "hits": len(hits), "limited": len(hits) >= limit, "results": results, "snippets_for": SNIPPET_TRAJECTORIES}
+
+    def _snippet_run(self, trajectory_id: str) -> NormalizedRun | None:
+        try:
+            return self._load(trajectory_id, cache=False)[1]
+        except (FileNotFoundError, KeyError, ValueError, OSError):
+            return None
 
     def start_reindex(self, collection: str) -> dict[str, Any]:
         """Re-import every source of a collection (after an upgrade added index fields)."""
@@ -1048,7 +1062,10 @@ class WorkbenchService:
                 "trained_share": row["readiness"].get("trained_share"),
                 "issues": [{"key": i["key"], "severity": i["severity"]} for i in row["readiness"].get("issues", [])],
             }
-        item["instruction_preview"] = (row.get("instruction") or "")[:240]
+        if isinstance(row.get("jev_summary"), dict):
+            # The library's chips and claim check read these. The whole summary (every flagged
+            # step, phase counts, ...) was most of a list page; it stays in the index.
+            item["jev_summary"] = {key: row["jev_summary"][key] for key in LIST_JEV_KEYS if key in row["jev_summary"]}
         return item
 
     def _episodes(self, collection: str | None) -> tuple[list[dict[str, Any]], dict[str, str]]:

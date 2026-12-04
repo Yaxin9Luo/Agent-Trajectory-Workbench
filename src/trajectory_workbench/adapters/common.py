@@ -197,7 +197,7 @@ def content_images(content: Any) -> list[dict[str, str]]:
     if not isinstance(content, list):
         return []
     images: list[dict[str, str]] = []
-    seen: set[str] = set()
+    seen: set[tuple] = set()
     for item in content:
         if not isinstance(item, dict):
             continue
@@ -213,7 +213,9 @@ def content_images(content: Any) -> list[dict[str, str]]:
             image = image_reference(str(item.get("image_url", "")))
         if image is None:
             continue
-        key = json.dumps(image, sort_keys=True)
+        # Not json.dumps: for an inline image that copies its base64 (hundreds of KB) only to
+        # compare it; it was a third of the time of loading a Slides sample with screenshots.
+        key = tuple(sorted(image.items()))
         if key in seen:
             continue
         seen.add(key)
