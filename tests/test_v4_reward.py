@@ -344,6 +344,82 @@ class RlRunTest(unittest.TestCase):
         self.assertEqual((labels["rl"]["decks"], labels["rl"]["runs_root"]), (2, "/run/episodes"))
         self.assertEqual(labels["v1"]["runs_root"], "/runs")
 
+    def test_episode_reward_manual_override_supersedes_verifier_work(self) -> None:
+        run_override = self.base / "run_override"
+        manual_ep = run_override / "episodes" / "g0_i0_a1"
+        manual_trial = make_trial(manual_ep / "harbor" / "job" / "id" / "task-override__1", "task-override")
+        write_json(manual_trial / "verifier" / "work" / "reward.json", {
+            "artifact_id": "task-override",
+            "masked": False,
+            "R": 0.0,
+            "tier": 0,
+            "deck_fault": [{"stage": "load", "kind": "no index.html"}],
+            "ledger": [{"id": "c1", "pass": False, "severity": "fatal"}],
+        })
+        write_json(manual_ep / "reward.json", {
+            "state": "masked",
+            "masked": True,
+            "R": None,
+            "tier": None,
+            "deck_fault": None,
+            "reason": "vllm_engine_dead_exit1",
+            "unknown": [],
+            "manual": True,
+        })
+
+        normal_ep = run_override / "episodes" / "g0_i1_a1"
+        normal_trial = make_trial(normal_ep / "harbor" / "job" / "id" / "task-normal__1", "task-normal")
+        write_json(normal_trial / "verifier" / "work" / "reward.json", {
+            "artifact_id": "task-normal",
+            "masked": False,
+            "R": 0.8,
+            "tier": 3,
+            "tier_name": "pass",
+            "scorer": "2026-11-10.32",
+            "ledger": [{"id": "c2", "pass": False, "severity": "minor"}],
+        })
+        write_json(normal_ep / "reward.json", {
+            "state": "scored",
+            "masked": False,
+            "R": 0.8,
+            "tier": 3,
+            "unknown": [],
+        })
+
+        self.service.import_rl_run(str(run_override), "rl-override", [0])
+        rows = {
+            row["task_id"]: row
+            for row in self.service.list_trajectories(collection="rl-override", episodes=True)["items"]
+        }
+
+        manual_row = rows["task-override"]
+        self.assertTrue(manual_row["v4_masked"])
+        self.assertIsNone(manual_row["v4_r"])
+        self.assertIsNone(manual_row["v4_tier"])
+        manual_detail = self.service.get_trajectory(manual_row["id"])["v4_reward"]
+        self.assertIsNone(manual_detail["deck_fault"])
+        self.assertEqual(manual_detail["failed"], [])
+        self.assertEqual(v4_reward.masked_reason(manual_detail), "vllm_engine_dead_exit1")
+        self.assertEqual(
+            self.service.list_trajectories(
+                collection="rl-override",
+                episodes=True,
+                v4_masked_reason="vllm_engine_dead_exit1",
+            )["total"],
+            1,
+        )
+
+        normal_row = rows["task-normal"]
+        self.assertFalse(normal_row["v4_masked"])
+        self.assertEqual(normal_row["v4_r"], 0.8)
+        self.assertEqual(normal_row["v4_tier"], 3)
+        normal_detail = self.service.get_trajectory(normal_row["id"])["v4_reward"]
+        self.assertEqual([item["id"] for item in normal_detail["failed"]], ["c2"])
+        self.assertEqual(
+            Path(normal_detail["reward_path"]).resolve(),
+            (normal_trial / "verifier" / "work" / "reward.json").resolve(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

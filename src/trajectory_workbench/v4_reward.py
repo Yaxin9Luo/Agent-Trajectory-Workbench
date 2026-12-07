@@ -119,6 +119,67 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _apply_episode_reward_override(
+    row: dict[str, Any],
+    episode_reward: dict[str, Any],
+    episode_reward_path: Path,
+) -> None:
+    """Apply an episode-level `reward.json` override onto a `verifier/work/reward.json` row.
+
+    RL runs sometimes patch `episode/reward.json` after rollout (for example setting
+    `manual: true, masked: true, reason: "vllm_engine_dead_exit1"`) without editing
+    `trial/verifier/work/reward.json`. Keep `work_dir` intact so stills still resolve.
+    """
+    ep_masked = bool(episode_reward.get("masked")) or episode_reward.get("R") is None
+    ep_r = None if ep_masked else episode_reward.get("R")
+    row_masked = bool(row.get("masked")) or row.get("R") is None
+    row_r = None if row_masked else row.get("R")
+    if (ep_r is None) != (row_r is None):
+        r_differs = True
+    elif ep_r is not None and row_r is not None:
+        r_differs = abs(float(ep_r) - float(row_r)) > 1e-4
+    else:
+        r_differs = False
+
+    if not (bool(episode_reward.get("manual")) or ep_masked != row_masked or r_differs):
+        return
+
+    row["masked"] = ep_masked
+    row["R"] = ep_r
+    if "tier" in episode_reward:
+        row["tier"] = episode_reward.get("tier")
+    if "tier_name" in episode_reward:
+        row["tier_name"] = episode_reward.get("tier_name")
+    elif ep_masked:
+        row["tier_name"] = None
+    if "deck_fault" in episode_reward:
+        row["deck_fault"] = episode_reward.get("deck_fault")
+    if "failed_stage" in episode_reward:
+        row["failed_stage"] = episode_reward.get("failed_stage")
+    elif ep_masked:
+        row["failed_stage"] = None
+    if episode_reward.get("scorer") is not None:
+        row["scorer"] = episode_reward.get("scorer")
+    if ep_masked:
+        ep_unknown = episode_reward.get("unknown") if isinstance(episode_reward.get("unknown"), list) else []
+        ep_reason = episode_reward.get("reason")
+        if ep_unknown:
+            row["unknown"] = ep_unknown
+        elif isinstance(ep_reason, str) and ep_reason.strip():
+            row["unknown"] = [{
+                "reason": ep_reason.strip(),
+                "stage": "manual" if episode_reward.get("manual") else "episode",
+            }]
+        else:
+            row["unknown"] = []
+        row["failed"] = []
+        row["derived_items"] = []
+    row["has_errors"] = has_errors(row)
+    row["reward_path"] = str(episode_reward_path)
+    if episode_reward.get("manual"):
+        row["manual_override"] = True
+
+
 def _episode_timestamp(episode: Path) -> float:
     """Completion/request timestamp used to slice timestamp-batched RL runs into steps."""
     for name in ("request.json", "summary.json", "reward.json"):
@@ -211,6 +272,11 @@ def scan_rl_run(
             if not task_id:
                 raise ValueError("neither result.json nor reward.json names the task")
             row = read_deck(work_dir, str(episode), str(task_id))
+            episode_reward_path = episode / "reward.json"
+            if work_dir != episode and episode_reward_path.is_file():
+                ep_reward = _read_json_dict(episode_reward_path)
+                if ep_reward is not None:
+                    _apply_episode_reward_override(row, ep_reward, episode_reward_path)
         except (OSError, ValueError) as error:
             errors.append({"task_id": episode.name, "error": str(error)[:300]})
             return
